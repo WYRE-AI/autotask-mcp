@@ -25,7 +25,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_search_contacts` | Search for contacts | `searchTerm`, `companyID`, `isActive` |
-| `autotask_create_contact` | Create a new contact | `firstName`, `lastName`, `companyID` (required) |
+| `autotask_create_contact` | Create a new contact under its company (`POST /Companies/{companyID}/Contacts`) | `firstName`, `lastName`, `companyID` (required), `isActive` (optional, defaults to true) |
 
 ## Tickets
 

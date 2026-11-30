@@ -106,6 +106,15 @@ describe('AutotaskService.createContact() uses the Companies child route', () =>
     expect(calls(fetchMock)[0]!.body.isActive).toBe(expected);
   });
 
+  test('accepts an explicit companyID of 0 (the root company)', async () => {
+    const fetchMock = mockFetch();
+    const service = new AutotaskService(config, logger);
+
+    await service.createContact({ companyID: 0, firstName: 'Ada', lastName: 'Lovelace' });
+
+    expect(calls(fetchMock)[0]!.route).toBe('POST /ATServicesRest/v1.0/Companies/0/Contacts');
+  });
+
   test('accepts a numeric-string companyID and sends it as a number', async () => {
     const fetchMock = mockFetch();
     const service = new AutotaskService(config, logger);
@@ -117,7 +126,7 @@ describe('AutotaskService.createContact() uses the Companies child route', () =>
     expect(sent[0]!.body.companyID).toBe(777);
   });
 
-  test.each([undefined, null, '', 'abc', -1, 1.5])(
+  test.each([undefined, null, '', '   ', 'abc', -1, 1.5, false, true, []])(
     'rejects companyID=%p before any network call',
     async (companyID) => {
       const fetchMock = mockFetch();
