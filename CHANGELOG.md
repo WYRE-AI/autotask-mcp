@@ -28,6 +28,8 @@
 
 ### Fixed
 
+- **`autotask_create_contact` failed on every call.** `createContact()` sent `POST /Contacts`, which is not a create route: Autotask answers with an IIS HTML 404 ("404 - File or directory not found."). Contacts are created through their parent company, so the create now goes to `POST /Companies/{companyID}/Contacts` via `childCreate()`, the same route pattern as tasks, phases, notes and charges. `isActive` is a required integer on the Contact entity and was never sent; it now defaults to `1`, and the tool accepts an optional boolean `isActive`. `companyID` is checked before any network call: a missing, empty or non-integer value fails with a clear error instead of being coerced to `0`, the root company. There is no fallback to `POST /Contacts`: on a write, a 404 can mean the parent company doesn't exist. Adds `tests/contact-create-child-route.test.ts`.
+
 - **The HTTP transport no longer exits on a malformed request (WYREAI-741).** The request
   target was parsed against the client-supplied `Host` header, and a value that does not parse
   (or a target such as `//`) threw inside the request listener before authentication. The
