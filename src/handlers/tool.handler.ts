@@ -1477,7 +1477,25 @@ export class AutotaskToolHandler {
         const r = await s.searchCompanyNotes(a.companyId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} company notes` };
       }],
       ['autotask_create_company_note', async (a) => {
-        const id = await s.createCompanyNote(a.companyId, { title: a.title, description: a.description, actionType: a.actionType });
+        if (a.actionType === undefined || a.actionType === null) {
+          throw new Error('actionType is required. Picklist values are tenant-specific — call autotask_get_field_info with entityType "CompanyNotes" and fieldName "actionType" to discover the correct ID.');
+        }
+        if (a.assignedResourceID === undefined || a.assignedResourceID === null) {
+          throw new Error('assignedResourceID is required — the resource (user) the note is assigned to. Use autotask_search_resources to find the ID.');
+        }
+        for (const field of ['startDateTime', 'endDateTime'] as const) {
+          if (a[field] !== undefined && a[field] !== null && Number.isNaN(Date.parse(a[field]))) {
+            throw new Error(`${field} must be an ISO 8601 date-time (e.g. 2026-11-30T14:00:00Z)`);
+          }
+        }
+        const id = await s.createCompanyNote(a.companyId, {
+          title: a.title,
+          description: a.description,
+          actionType: a.actionType,
+          assignedResourceID: a.assignedResourceID,
+          ...(a.startDateTime != null ? { startDateTime: a.startDateTime } : {}),
+          ...(a.endDateTime != null ? { endDateTime: a.endDateTime } : {}),
+        });
         return { result: id, message: `Successfully created company note with ID: ${id}` };
       }],
 

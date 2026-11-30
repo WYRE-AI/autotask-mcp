@@ -28,6 +28,8 @@
 
 ### Fixed
 
+- **`autotask_create_company_note` failed on every call.** The tool sent a TicketNotes-shaped body (`title`, `description`, optional `actionType`) to `POST /Companies/{id}/Notes`, and Autotask rejected it with "HTTP 500: Missing Required Field: endDateTime." CompanyNotes is a different entity: its text fields are `name` (128) and `note` (32000), and `actionType`, `assignedResourceID`, `startDateTime` and `endDateTime` are all required. So even with the times present, the note text would have been dropped. `createCompanyNote()` now maps `title` to `name` and `description` to `note` (native `name`/`note` win if both are given), and defaults `startDateTime` to now and `endDateTime` to `startDateTime`, which is how plain notes are stored. The tool now requires `actionType` and `assignedResourceID`. Following #126, it doesn't guess tenant-specific picklist IDs: a missing `actionType` points to `autotask_get_field_info` (entity `CompanyNotes`), and a missing `assignedResourceID` points to `autotask_search_resources`. Both checks, plus a check that the optional `startDateTime`/`endDateTime` are valid ISO 8601, run before any network call. Adds `tests/create-company-note-fields.test.ts`.
+
 - **The HTTP transport no longer exits on a malformed request (WYREAI-741).** The request
   target was parsed against the client-supplied `Host` header, and a value that does not parse
   (or a target such as `//`) threw inside the request listener before authentication. The
