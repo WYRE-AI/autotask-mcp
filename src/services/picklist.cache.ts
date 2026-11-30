@@ -274,22 +274,29 @@ export class PicklistCache {
    * A load only this caller awaits, so its signal can cancel the HTTP request
    * (freeing the tenant's concurrency slot) without rejecting anyone else. It
    * is never put in `loading`. A success is stored like a shared load's; a
-   * failure sets the backoff on the cached entry, unless another load stored
-   * that entry while this one ran. Rejects only on abort.
+   * failure sets the backoff on the cached entry (see markFailed). Rejects
+   * only on abort.
    */
   private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
-    const startedAt = Date.now();
     const loaded = await this.loadFields(entityType, signal);
     if (!loaded.unavailable) {
       this.store(key, loaded.fields);
       return { fields: loaded.fields };
     }
     const entry = this.cache.get(key);
-    if (entry && entry.loadedAt < startedAt) {
-      entry.retryAfter = retryDeadline(loaded.unavailable);
-      entry.failure = loaded.unavailable;
-    }
+    if (entry) this.markFailed(entry, loaded.unavailable);
     return { fields: entry?.fields ?? stale ?? [], unavailable: loaded.unavailable };
+  }
+
+  /**
+   * Back off a failed refresh on `entry`, but only while it is still expired:
+   * own loads aren't in `loading`, so a concurrent load may have stored a fresh
+   * copy since this one started, and that copy must not be reported as failed.
+   */
+  private markFailed(entry: CachedFields, failure: FieldsUnavailable): void {
+    if (Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return;
+    entry.retryAfter = retryDeadline(failure);
+    entry.failure = failure;
   }
 
   /** Start a load for `key`, replacing any in-flight one. Never rejects. */
@@ -305,10 +312,7 @@ export class PicklistCache {
           return { fields: loaded.fields };
         }
         const entry = this.cache.get(key);
-        if (entry && current) {
-          entry.retryAfter = retryDeadline(loaded.unavailable);
-          entry.failure = loaded.unavailable;
-        }
+        if (entry && current) this.markFailed(entry, loaded.unavailable);
         return { fields: entry?.fields ?? stale ?? [], unavailable: loaded.unavailable };
       })
       .finally(() => {

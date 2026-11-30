@@ -100,6 +100,9 @@ describe('PicklistCache vendor failures', () => {
       fn.mockRejectedValueOnce(Object.assign(new Error('HTTP 503'), { status: 503 }));
       await expect(cache.getFields('Companies', { signal: new AbortController().signal })).resolves.toEqual(FIELDS);
       expect(fn).toHaveBeenCalledTimes(2);
+      // The stale entry is marked: within the backoff it is served with the failure, without a refetch.
+      await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
+      expect(fn).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
     }
@@ -122,6 +125,32 @@ describe('PicklistCache own-load failure', () => {
     await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
     failOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
     await expect(own).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+  });
+});
+
+describe('PicklistCache shared-load failure', () => {
+  it('does not mark an entry an own load stored while the shared load ran', async () => {
+    let resolveOwn!: (f: FieldInfo[]) => void;
+    let failShared!: (e: Error) => void;
+    const fn = jest.fn((_e: string, opts?: { signal?: AbortSignal }) =>
+      opts?.signal
+        ? new Promise<FieldInfo[]>((resolve) => {
+            resolveOwn = resolve;
+          })
+        : new Promise<FieldInfo[]>((_resolve, reject) => {
+            failShared = reject;
+          })
+    );
+    const cache = new PicklistCache(logger as any, fn);
+    // The own load isn't in `loading`, so the unsignalled caller starts a shared load beside it.
+    const own = cache.lookupFields('Companies', { signal: new AbortController().signal });
+    const shared = cache.lookupFields('Companies');
+    expect(fn).toHaveBeenCalledTimes(2);
+    resolveOwn(FIELDS);
+    await expect(own).resolves.toEqual({ fields: FIELDS });
+    failShared(Object.assign(new Error('HTTP 429'), { status: 429 }));
+    await shared;
     await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
   });
 });
