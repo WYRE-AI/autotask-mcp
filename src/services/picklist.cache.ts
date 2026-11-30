@@ -68,6 +68,23 @@ export interface FieldsLookup {
   unavailable?: FieldsUnavailable;
 }
 
+/** Load options. An aborted `signal` rejects the caller's own load; see getFields. */
+export interface LookupOptions {
+  signal?: AbortSignal;
+}
+
+type FieldInfoFn = (entityType: string, opts?: LookupOptions) => Promise<FieldInfo[]>;
+
+/** Thrown by a signalled getFields when field info could not be loaded and no copy is cached. */
+export class FieldsUnavailableError extends Error {
+  readonly status: number | undefined;
+  constructor(entityType: string, failure: FieldsUnavailable) {
+    super(`Field info for ${entityType} is unavailable${failure.status !== undefined ? ` (HTTP ${failure.status})` : ''}`);
+    this.name = 'FieldsUnavailableError';
+    this.status = failure.status;
+  }
+}
+
 interface InFlight {
   promise: Promise<FieldsLookup>;
   startedAt: number;
@@ -131,7 +148,7 @@ export class PicklistCache {
   private keyPrefix: string;
   private maxEntries: number;
   private logger: Logger;
-  private getFieldInfoFn: (entityType: string) => Promise<FieldInfo[]>;
+  private getFieldInfoFn: FieldInfoFn;
 
   /**
    * With a `storeKey` the loaded data is shared with every PicklistCache for
@@ -139,7 +156,7 @@ export class PicklistCache {
    */
   constructor(
     logger: Logger,
-    getFieldInfoFn: (entityType: string) => Promise<FieldInfo[]>,
+    getFieldInfoFn: FieldInfoFn,
     storeKey?: string
   ) {
     this.logger = logger;
@@ -157,9 +174,33 @@ export class PicklistCache {
     }
   }
 
-  /** Field info for an entity type (lazy-loaded, cached). See lookupFields. */
-  async getFields(entityType: string): Promise<FieldInfo[]> {
-    return (await this.lookupFields(entityType)).fields;
+  /**
+   * Field info for an entity type (lazy-loaded, cached). See lookupFields.
+   *
+   * Without a signal this never rejects: a failure gives the last good copy,
+   * or []. With one, it rejects when the signal aborts this caller's own load,
+   * and with FieldsUnavailableError when the load fails and nothing is cached,
+   * so a best-effort caller can tell a failure from an empty field list.
+   */
+  async getFields(entityType: string, opts?: LookupOptions): Promise<FieldInfo[]> {
+    const { fields, unavailable } = await this.lookupFields(entityType, opts);
+    if (opts?.signal && unavailable && fields.length === 0) throw new FieldsUnavailableError(entityType, unavailable);
+    return fields;
+  }
+
+  /**
+   * Drop cached field info for `entityType`, or for every entity type. Only
+   * this cache's own entries: in the shared store, other credential sets keep theirs.
+   */
+  clearCache(entityType?: string): void {
+    const keys = entityType !== undefined
+      ? [this.keyPrefix + entityType]
+      : [...this.cache.keys()].filter(k => k.startsWith(this.keyPrefix));
+    for (const key of keys) {
+      this.cache.delete(key);
+      this.coldFailures.delete(key);
+    }
+    if (entityType === undefined) this.coldFailures.clear(); // instance-local, so all of it is ours
   }
 
   /**
@@ -173,15 +214,21 @@ export class PicklistCache {
    * and refreshes are retried at most every RETRY_BACKOFF_MS, or later when a
    * 429's Retry-After says so. With nothing cached, a failure returns [] with
    * the failure attached, and this instance doesn't retry it within the backoff.
+   *
+   * With `opts.signal`, a load this caller starts is its own and is not
+   * shared: aborting it rejects this call only and caches nothing, and other
+   * callers never join it. A caller with a signal still joins a shared load
+   * already in flight, which its signal does not cancel.
    */
-  async lookupFields(entityType: string): Promise<FieldsLookup> {
+  async lookupFields(entityType: string, opts?: LookupOptions): Promise<FieldsLookup> {
+    const signal = opts?.signal;
     const key = this.keyPrefix + entityType;
     const now = Date.now();
     const cached = this.cache.get(key);
     if (!cached) {
       const cold = this.coldFailures.get(key);
       if (cold && now < cold.retryAfter) return { fields: [], unavailable: cold.failure };
-      const result = await this.refresh(key, entityType, undefined, now);
+      const result = await this.refresh(key, entityType, undefined, now, signal);
       if (result.unavailable && result.fields.length === 0) {
         this.coldFailures.set(key, { failure: result.unavailable, retryAfter: retryDeadline(result.unavailable) });
       } else {
@@ -198,7 +245,7 @@ export class PicklistCache {
     const backingOff = cached.retryAfter !== undefined && now < cached.retryAfter;
     if (!expired || backingOff) return current;
     if (this.liveLoad(key, now)) return current; // another caller is refreshing it
-    return this.refresh(key, entityType, cached.fields, now);
+    return this.refresh(key, entityType, cached.fields, now, signal);
   }
 
   /** The in-flight load for `key`, unless there is none or it looks dead. */
@@ -212,10 +259,36 @@ export class PicklistCache {
    * `stale` on failure, so a caller that joins after the entry was evicted
    * still gets the last good copy. Never rejects.
    */
-  private refresh(key: string, entityType: string, stale: FieldInfo[] | undefined, now: number): Promise<FieldsLookup> {
+  private refresh(
+    key: string,
+    entityType: string,
+    stale: FieldInfo[] | undefined,
+    now: number,
+    signal?: AbortSignal
+  ): Promise<FieldsLookup> {
     const live = this.liveLoad(key, now);
-    if (live) return this.join(live, key, entityType, stale);
-    return this.startLoad(key, entityType, stale, now);
+    if (live) return this.join(live, key, entityType, stale, signal);
+    return signal ? this.ownLoad(key, entityType, stale, signal) : this.startLoad(key, entityType, stale, now);
+  }
+
+  /**
+   * A load only this caller awaits, so its signal can cancel the HTTP request
+   * (freeing the tenant's concurrency slot) without rejecting anyone else. It
+   * is never put in `loading`. A success is stored like a shared load's; a
+   * failure sets the backoff on the cached entry. Rejects only on abort.
+   */
+  private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
+    const loaded = await this.loadFields(entityType, signal);
+    if (!loaded.unavailable) {
+      this.store(key, loaded.fields);
+      return { fields: loaded.fields };
+    }
+    const entry = this.cache.get(key);
+    if (entry) {
+      entry.retryAfter = retryDeadline(loaded.unavailable);
+      entry.failure = loaded.unavailable;
+    }
+    return { fields: entry?.fields ?? stale ?? [], unavailable: loaded.unavailable };
   }
 
   /** Start a load for `key`, replacing any in-flight one. Never rejects. */
@@ -251,7 +324,13 @@ export class PicklistCache {
    * start a fresh load, which replaces the stalled one, or join a newer load
    * if someone else already replaced it.
    */
-  private async join(live: InFlight, key: string, entityType: string, stale: FieldInfo[] | undefined): Promise<FieldsLookup> {
+  private async join(
+    live: InFlight,
+    key: string,
+    entityType: string,
+    stale: FieldInfo[] | undefined,
+    signal?: AbortSignal
+  ): Promise<FieldsLookup> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const expired = new Promise<null>((resolve) => {
       timer = setTimeout(() => resolve(null), JOIN_WAIT_MS);
@@ -264,6 +343,7 @@ export class PicklistCache {
     }
     // The stalled load may hold a last good copy this caller never saw (its entry was evicted).
     const fallback = stale ?? live.stale;
+    if (signal) return this.ownLoad(key, entityType, fallback, signal);
     if (this.loading.get(key) === live) return this.startLoad(key, entityType, fallback, Date.now());
     return this.refresh(key, entityType, fallback, Date.now());
   }
@@ -319,14 +399,21 @@ export class PicklistCache {
     return this.getPicklistValues('Tickets', 'priority');
   }
 
-  /** Never rejects: a failure comes back as `unavailable`, so a shared load can't either. */
-  private async loadFields(entityType: string): Promise<FieldsLookup> {
+  /**
+   * A failure comes back as `unavailable`, so a shared load never rejects.
+   * The one exception is an aborted `signal`, which only an unshared load
+   * (ownLoad) passes: that rethrows, and nothing is recorded.
+   */
+  private async loadFields(entityType: string, signal?: AbortSignal): Promise<FieldsLookup> {
     this.logger.debug(`Loading field info for entity: ${entityType}`);
     try {
-      const fields = await this.getFieldInfoFn(entityType);
+      const fields = signal
+        ? await this.getFieldInfoFn(entityType, { signal })
+        : await this.getFieldInfoFn(entityType);
       this.logger.debug(`Loaded ${fields.length} fields for ${entityType}`);
       return { fields };
     } catch (error) {
+      if (signal?.aborted) throw error;
       const status = vendorStatus(error);
       this.logger.error(`Failed to load field info for ${entityType}${status !== undefined ? ` (HTTP ${status})` : ''}:`, error);
       const unavailable: FieldsUnavailable = status !== undefined ? { status } : {};
