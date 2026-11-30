@@ -1016,16 +1016,18 @@ export class AutotaskHttpClient {
         `/${parentEntity}/${parentId}/${childEntity}/query`,
         body
       );
-      return res?.items || [];
+      return (res?.items || []).slice(0, pageSize);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) {
-        // Fallback: GET /{Parent}/{id}/{Child} returns { items: [...] }
+        // Fallback: GET /{Parent}/{id}/{Child} returns { items: [...] }. It
+        // takes no MaxRecords and returns a full page (up to 500), so apply
+        // the caller's limit here.
         const res = await this.request<QueryResponse<T>>(
           'GET',
           `/${parentEntity}/${parentId}/${childEntity}`
         );
-        return res?.items || [];
+        return (res?.items || []).slice(0, pageSize);
       }
       throw err;
     }

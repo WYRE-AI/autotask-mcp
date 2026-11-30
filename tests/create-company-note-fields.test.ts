@@ -175,3 +175,53 @@ describe('autotask_create_company_note tool', () => {
     expect(schema.required).not.toContain('endDateTime');
   });
 });
+
+describe('autotask_search_company_notes honours pageSize', () => {
+  const page = Array.from({ length: 500 }, (_, i) => ({ id: i + 1, companyID: 0, name: `n${i}` }));
+
+  function mockChildQuery(queryStatus: number): jest.SpyInstance {
+    return jest.spyOn(global, 'fetch' as any).mockImplementation((...args: any[]) => {
+      const url = args[0] as string;
+      const init = (args[1] || {}) as RequestInit;
+      let status = 599;
+      let payload: unknown = `unexpected request: ${init.method} ${url}`;
+      if (init.method === 'POST' && /\/Companies\/0\/Notes\/query$/.test(url)) {
+        status = queryStatus;
+        payload = queryStatus === 200 ? { items: page } : '<html><title>404 - File or directory not found.</title></html>';
+      } else if ((init.method || 'GET') === 'GET' && /\/Companies\/0\/Notes$/.test(url)) {
+        status = 200;
+        payload = { items: page };
+      }
+      return Promise.resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get: () => null },
+        text: async () => (typeof payload === 'string' ? payload : JSON.stringify(payload)),
+      } as unknown as Response);
+    });
+  }
+
+  test.each([
+    ['the GET fallback (query route 404s)', 404],
+    ['the query route (server ignores MaxRecords)', 200],
+  ])('returns at most pageSize notes via %s', async (_label, queryStatus) => {
+    const fetchMock = mockChildQuery(queryStatus);
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+    const result = await handler.callTool('autotask_search_company_notes', { companyID: 0, pageSize: 1 });
+
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toMatch(/Found 1 company notes/);
+    const query = sent(fetchMock).find(c => c.route.endsWith('/Notes/query'));
+    expect(query?.body.MaxRecords).toBe(1);
+  });
+
+  test('defaults to 25 when pageSize is omitted', async () => {
+    mockChildQuery(404);
+    const service = new AutotaskService(config, logger);
+
+    const notes = await service.searchCompanyNotes(0);
+
+    expect(notes).toHaveLength(25);
+  });
+});
