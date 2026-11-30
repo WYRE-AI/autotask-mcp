@@ -267,15 +267,16 @@ export class PicklistCache {
   ): Promise<FieldsLookup> {
     const live = this.liveLoad(key, now);
     if (live) return this.join(live, key, entityType, stale, signal);
-    return signal ? this.ownLoad(key, entityType, stale, signal) : this.startLoad(key, entityType, stale, now);
+    // A load taken for dead may hold the only last good copy (its entry was evicted).
+    const fallback = stale ?? this.loading.get(key)?.stale;
+    return signal ? this.ownLoad(key, entityType, fallback, signal) : this.startLoad(key, entityType, fallback, now);
   }
 
   /**
    * A load only this caller awaits, so its signal can cancel the HTTP request
    * (freeing the tenant's concurrency slot) without rejecting anyone else. It
    * is never put in `loading`. A success is stored like a shared load's; a
-   * failure sets the backoff on the cached entry (see markFailed). Rejects
-   * only on abort.
+   * failure is settled by settleFailure. Rejects only on abort.
    */
   private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
     const loaded = await this.loadFields(entityType, signal);
@@ -283,20 +284,31 @@ export class PicklistCache {
       this.store(key, loaded.fields);
       return { fields: loaded.fields };
     }
-    const entry = this.cache.get(key);
-    if (entry) this.markFailed(entry, loaded.unavailable);
-    return { fields: entry?.fields ?? stale ?? [], unavailable: loaded.unavailable };
+    return this.settleFailure(key, loaded.unavailable, stale, true);
   }
 
   /**
-   * Back off a failed refresh on `entry`, but only while it is still expired:
-   * own loads aren't in `loading`, so a concurrent load may have stored a fresh
-   * copy since this one started, and that copy must not be reported as failed.
+   * The answer to a failed load, and what it records when `mayWrite`.
+   *
+   * An entry that is no longer expired was stored by a concurrent load (own
+   * loads aren't in `loading`, so one can run beside a shared load), so it is
+   * left alone. Otherwise an authorization denial (401/403) drops the entry
+   * and its fallback, so credentials Autotask now refuses stop being served
+   * what they loaded before; any other failure backs off and serves the last
+   * good copy.
    */
-  private markFailed(entry: CachedFields, failure: FieldsUnavailable): void {
-    if (Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return;
-    entry.retryAfter = retryDeadline(failure);
-    entry.failure = failure;
+  private settleFailure(key: string, failure: FieldsUnavailable, stale: FieldInfo[] | undefined, mayWrite: boolean): FieldsLookup {
+    const entry = this.cache.get(key);
+    if (entry && Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return { fields: entry.fields, unavailable: failure };
+    if (failure.status === 401 || failure.status === 403) {
+      if (mayWrite) this.cache.delete(key);
+      return { fields: [], unavailable: failure };
+    }
+    if (entry && mayWrite) {
+      entry.retryAfter = retryDeadline(failure);
+      entry.failure = failure;
+    }
+    return { fields: entry?.fields ?? stale ?? [], unavailable: failure };
   }
 
   /** Start a load for `key`, replacing any in-flight one. Never rejects. */
@@ -311,9 +323,7 @@ export class PicklistCache {
           if (current) this.store(key, loaded.fields);
           return { fields: loaded.fields };
         }
-        const entry = this.cache.get(key);
-        if (entry && current) this.markFailed(entry, loaded.unavailable);
-        return { fields: entry?.fields ?? stale ?? [], unavailable: loaded.unavailable };
+        return this.settleFailure(key, loaded.unavailable, stale, current);
       })
       .finally(() => {
         // A newer load may have replaced this one if it was taken for dead.

@@ -284,6 +284,45 @@ describe('PicklistCache shared store', () => {
     }
   });
 
+  it('a replacement for a dead load whose entry was evicted still falls back to its last good copy', async () => {
+    const load = jest.fn().mockImplementation(async (entity: string) => fields(entity));
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      await new PicklistCache(logger, jest.fn().mockResolvedValue(fields('Old')), 'k').getFields('Tickets');
+      now.mockReturnValue(1_000 + TTL_MS + 1);
+      void new PicklistCache(logger, jest.fn().mockReturnValue(new Promise<FieldInfo[]>(() => {})), 'k').lookupFields('Tickets'); // stalls
+      for (let i = 0; i < 1000; i++) await new PicklistCache(logger, load, `k${i}`).getFields('Tickets'); // evicts 'k'
+      now.mockReturnValue(1_000 + TTL_MS + 1 + 91_000); // the stalled load now counts as dead
+      const failing = jest.fn().mockRejectedValue(Object.assign(new Error('HTTP 503'), { status: 503 }));
+      const got = await new PicklistCache(logger, failing, 'k').lookupFields('Tickets');
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(labelOf(got.fields)).toBe('Old');
+      expect(got.unavailable).toEqual({ status: 503 });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('a refresh refused with 401/403 drops the cached copy instead of serving it', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      for (const status of [401, 403]) {
+        _resetSharedPicklistStore();
+        now.mockReturnValue(1_000);
+        await new PicklistCache(logger, jest.fn().mockResolvedValue(fields('Old')), 'k').getFields('Tickets');
+        now.mockReturnValue(1_000 + TTL_MS + 1);
+        const denied = jest.fn().mockRejectedValue(Object.assign(new Error(`HTTP ${status}`), { status }));
+        expect(await new PicklistCache(logger, denied, 'k').lookupFields('Tickets')).toEqual({ fields: [], unavailable: { status } });
+        // Nothing left to serve: the next request loads again rather than getting the old copy.
+        const next = jest.fn().mockResolvedValue(fields('New'));
+        expect(labelOf(await new PicklistCache(logger, next, 'k').getFields('Tickets'))).toBe('New');
+        expect(next).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('honours a 429 Retry-After longer than the 30 s backoff, cold and cached', async () => {
     const limited = () => new AutotaskRateLimitError('HTTP 429', 45);
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
