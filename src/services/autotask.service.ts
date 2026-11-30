@@ -230,8 +230,15 @@ export class AutotaskService {
     for (;;) {
       const fetched = await http.query<T>(entity, filters, { maxRecords });
       const kept = fetched.filter(keep);
-      if (kept.length >= targetEnd || fetched.length < maxRecords || maxRecords >= MAX_PAGED_RECORDS) {
+      if (kept.length >= targetEnd || fetched.length < maxRecords) {
         return { items: kept.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+      }
+      if (maxRecords >= MAX_PAGED_RECORDS) {
+        // More rows exist but the page is not full: a short page here would look like the end.
+        throw new Error(
+          `Reading page ${page} (pageSize ${pageSize}) needs more than ${MAX_PAGED_RECORDS} rows, the paging limit. ` +
+          "Narrow the search instead (for example a shorter date range, or a resource or company filter)."
+        );
       }
       maxRecords = Math.min(maxRecords * 2, MAX_PAGED_RECORDS);
     }
