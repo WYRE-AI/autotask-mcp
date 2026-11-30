@@ -106,6 +106,26 @@ describe('PicklistCache vendor failures', () => {
   });
 });
 
+describe('PicklistCache own-load failure', () => {
+  it('does not mark an entry another load stored while the own load ran', async () => {
+    let failOwn!: (e: Error) => void;
+    const fn = jest.fn((_e: string, opts?: { signal?: AbortSignal }) =>
+      opts?.signal
+        ? new Promise<FieldInfo[]>((_resolve, reject) => {
+            failOwn = reject;
+          })
+        : Promise.resolve(FIELDS)
+    );
+    const cache = new PicklistCache(logger as any, fn);
+    const own = cache.lookupFields('Companies', { signal: new AbortController().signal });
+    await new Promise((r) => setTimeout(r, 5)); // a later request stores a fresh copy
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+    failOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
+    await expect(own).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+  });
+});
+
 describe('PicklistCache signalled loads with a shared store', () => {
   it('an aborted own load leaves the shared store empty for other requests', async () => {
     const { _resetSharedPicklistStore } = await import('../src/services/picklist.cache');

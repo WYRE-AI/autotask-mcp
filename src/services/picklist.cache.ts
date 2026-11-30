@@ -196,11 +196,10 @@ export class PicklistCache {
     const keys = entityType !== undefined
       ? [this.keyPrefix + entityType]
       : [...this.cache.keys()].filter(k => k.startsWith(this.keyPrefix));
-    for (const key of keys) {
-      this.cache.delete(key);
-      this.coldFailures.delete(key);
-    }
-    if (entityType === undefined) this.coldFailures.clear(); // instance-local, so all of it is ours
+    for (const key of keys) this.cache.delete(key);
+    // coldFailures is instance-local, so all of it is ours.
+    if (entityType === undefined) this.coldFailures.clear();
+    else this.coldFailures.delete(this.keyPrefix + entityType);
   }
 
   /**
@@ -275,16 +274,18 @@ export class PicklistCache {
    * A load only this caller awaits, so its signal can cancel the HTTP request
    * (freeing the tenant's concurrency slot) without rejecting anyone else. It
    * is never put in `loading`. A success is stored like a shared load's; a
-   * failure sets the backoff on the cached entry. Rejects only on abort.
+   * failure sets the backoff on the cached entry, unless another load stored
+   * that entry while this one ran. Rejects only on abort.
    */
   private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
+    const startedAt = Date.now();
     const loaded = await this.loadFields(entityType, signal);
     if (!loaded.unavailable) {
       this.store(key, loaded.fields);
       return { fields: loaded.fields };
     }
     const entry = this.cache.get(key);
-    if (entry) {
+    if (entry && entry.loadedAt < startedAt) {
       entry.retryAfter = retryDeadline(loaded.unavailable);
       entry.failure = loaded.unavailable;
     }
