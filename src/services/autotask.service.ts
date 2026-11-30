@@ -65,6 +65,9 @@ import { FieldInfo, PicklistValue } from './picklist.cache';
  */
 export const MATCH_ALL: QueryFilter[] = [{ op: 'gte', field: 'id', value: 0 }];
 
+/** The furthest record a paged search may reach (page * pageSize): searches fetch and slice. */
+export const MAX_PAGED_RECORDS = 10_000;
+
 /**
  * Push an `eq` filter only when `value` is not `undefined`. Replaces the
  * `if (options.X !== undefined) filters.push({ op: 'eq', field: 'X', value: options.X })`
@@ -192,6 +195,34 @@ export class AutotaskService {
   /**
    * Ensure HTTP client is initialized (with lazy initialization).
    */
+  /**
+   * One page of a search, honouring the caller's `page`. Autotask's REST API pages by cursor
+   * (nextPageUrl), not offset, so this fetches up to page*pageSize records and slices, the same
+   * pattern as searchCompanies (#101). Before this, most searches ignored `page` and every page
+   * returned the first rows again. Asking past MAX_PAGED_RECORDS is refused: narrow the filters
+   * (for example a shorter date range) instead of walking thousands of rows per call.
+   */
+  private async queryPage<T>(
+    http: AutotaskHttpClient,
+    entity: string,
+    filters: QueryFilter[],
+    options: { page?: number; pageSize?: number },
+    defaultSize: number,
+    maxSize: number
+  ): Promise<{ items: T[]; page: number; pageSize: number }> {
+    const page = Math.max(1, Math.floor(Number(options.page) || 1));
+    const pageSize = Math.max(1, Math.min(Math.floor(Number(options.pageSize) || defaultSize), maxSize));
+    const targetEnd = page * pageSize;
+    if (targetEnd > MAX_PAGED_RECORDS) {
+      throw new Error(
+        `page ${page} with pageSize ${pageSize} reaches past record ${MAX_PAGED_RECORDS}, the paging limit. ` +
+        'Narrow the search instead (for example a shorter date range, or a resource or company filter).'
+      );
+    }
+    const fetched = await http.query<T>(entity, filters, { maxRecords: targetEnd });
+    return { items: fetched.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+  }
+
   private async ensureClient(): Promise<AutotaskHttpClient> {
     if (!this.http) {
       await this.ensureInitialized();
@@ -352,14 +383,10 @@ export class AutotaskService {
         filters.push({ op: 'eq', field: 'isActive', value: options.isActive });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 200);
-      const contacts = await http.query<AutotaskContact>(
-        'Contacts',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: contacts, page, pageSize } = await this.queryPage<AutotaskContact>(
+        http, 'Contacts', filters.length > 0 ? filters : MATCH_ALL, options, 25, 200);
 
-      this.logger.info(`Retrieved ${contacts.length} contacts (pageSize ${pageSize})`);
+      this.logger.info(`Retrieved ${contacts.length} contacts (page ${page}, pageSize ${pageSize})`);
       return contacts;
     } catch (error) {
       this.logger.error('Failed to search contacts:', error);
@@ -513,11 +540,11 @@ export class AutotaskService {
         filters.push({ op: 'gte', field: 'lastActivityDate', value: options.lastActivityAfter });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const tickets = await http.query<AutotaskTicket>('Tickets', filters, { maxRecords: pageSize });
+      const { items: tickets, page, pageSize } = await this.queryPage<AutotaskTicket>(
+        http, 'Tickets', filters, options, 25, 500);
       const optimized = tickets.map(t => this.optimizeTicketDataAggressive(t));
 
-      this.logger.info(`Retrieved ${optimized.length} tickets (pageSize ${pageSize})`);
+      this.logger.info(`Retrieved ${optimized.length} tickets (page ${page}, pageSize ${pageSize})`);
       return optimized;
     } catch (error) {
       this.logger.error('Failed to search tickets:', error);
@@ -876,12 +903,8 @@ export class AutotaskService {
       }
       mergeFilterEscapeHatch(filters, options.filter);
 
-      const pageSize = Math.min(options.pageSize || 25, 100);
-      const projects = await http.query<AutotaskProject>(
-        'Projects',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: projects } = await this.queryPage<AutotaskProject>(
+        http, 'Projects', filters.length > 0 ? filters : MATCH_ALL, options, 25, 100);
       const optimized = projects.map(p => this.optimizeProjectData(p));
       this.logger.info(`Retrieved ${optimized.length} projects`);
       return optimized;
@@ -1046,12 +1069,8 @@ export class AutotaskService {
           ]
         });
       }
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const resources = await http.query<AutotaskResource>(
-        'Resources',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: resources } = await this.queryPage<AutotaskResource>(
+        http, 'Resources', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${resources.length} resources`);
       return resources;
     } catch (error) {
@@ -2874,12 +2893,8 @@ export class AutotaskService {
         filters.push({ op: 'lte', field: 'postedDate', value: (options as any).postedBefore });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskBillingItem>(
-        'BillingItems',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items } = await this.queryPage<AutotaskBillingItem>(
+        http, 'BillingItems', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${items.length} billing items`);
       return items;
     } catch (error) {
@@ -2911,12 +2926,8 @@ export class AutotaskService {
         filters.push({ op: 'lte', field: 'approvalDateTime', value: (options as any).approvedBefore });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskBillingItemApprovalLevel>(
-        'BillingItemApprovalLevels',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items } = await this.queryPage<AutotaskBillingItemApprovalLevel>(
+        http, 'BillingItemApprovalLevels', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${items.length} billing item approval levels`);
       return items;
     } catch (error) {
@@ -2960,12 +2971,8 @@ export class AutotaskService {
         filters.push({ op: 'eq', field: 'isNonBillable', value: !(options as any).billable });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskTimeEntry>(
-        'TimeEntries',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items } = await this.queryPage<AutotaskTimeEntry>(
+        http, 'TimeEntries', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${items.length} time entries`);
       return items;
     } catch (error) {
