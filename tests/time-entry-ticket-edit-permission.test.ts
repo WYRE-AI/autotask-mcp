@@ -45,11 +45,13 @@ function append(actingUserEmail?: string, impersonationResourceId?: number) {
 
 function mockApi({
   resources = [{ id: 77, email, isActive: true }],
+  resourceLookupStatus,
   denial,
   afterCreate,
 }: {
   resources?: Array<{ id: number; email: string; isActive: boolean }>;
-  denial?: { status: number; detail: string };
+  resourceLookupStatus?: number;
+  denial?: { status: number; detail: string; forHeader?: string };
   afterCreate?: () => void;
 } = {}) {
   const writes: Array<{ route: string; impersonation: string | undefined }> = [];
@@ -58,6 +60,9 @@ function mockApi({
     const path = new URL(String(url)).pathname.replace('/ATServicesRest/v1.0', '');
     const route = `${init?.method} ${path}`;
     const impersonation = new Headers(init?.headers).get('ImpersonationResourceId') ?? undefined;
+    if (route === 'POST /Resources/query' && resourceLookupStatus) {
+      return Response.json({ errors: ['lookup failed'] }, { status: resourceLookupStatus });
+    }
     if (route.endsWith('/query')) {
       return Response.json({ items: route === 'POST /Resources/query' ? resources : [] });
     }
@@ -68,7 +73,7 @@ function mockApi({
       return Response.json({ itemId: 4242 });
     }
     if (route === operation) {
-      if (impersonation && denial) return Response.json({ errors: [denial.detail] }, { status: denial.status });
+      if (impersonation && denial && (denial.forHeader === undefined || denial.forHeader === impersonation)) return Response.json({ errors: [denial.detail] }, { status: denial.status });
       resolution = JSON.parse(String(init?.body)).resolution;
       return Response.json({ itemId: 100 });
     }
@@ -95,7 +100,6 @@ test('no acting-user resource match prevents both writes', async () => {
 test.each([
   { status: 403, detail: 'Forbidden' },
   { status: 500, detail: 'The logged in Resource does not have the adequate permissions to update this entity type.' },
-  { status: 500, detail: 'Impersonation is not permitted for this resource.' },
 ])('impersonation rejected with HTTP $status ($detail) keeps the time entry', async (denial) => {
   const writes = mockApi({ denial });
   const result = await append(email);
@@ -159,4 +163,50 @@ test('ordinary HTTP updates still retry a 403 as the API user', async () => {
     { route: operation, impersonation: undefined },
   ]);
   expect(isImpersonationRejected(username, email, operation)).toBe(true);
+});
+
+test('a structured 500 that only mentions impersonation is unconfirmed, not "not updated"', async () => {
+  const writes = mockApi({ denial: { status: 500, detail: 'Impersonation is not permitted for this resource.' } });
+  const result = await append(email);
+  expect(result.isError).toBeFalsy();
+  const { data } = JSON.parse(result.content[0]!.text);
+  expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false, resolutionWriteUnconfirmed: true });
+  expect(data.warning).toMatch(/could not be confirmed/);
+  expect(data.warning).not.toMatch(/was NOT updated/);
+  // Sent once, with the header; never re-sent as the API user.
+  expect(writes).toEqual([
+    { route: 'POST /TimeEntries', impersonation: '77' },
+    { route: operation, impersonation: '77' },
+  ]);
+  expect(isImpersonationRejected(username, email, operation)).toBe(false);
+});
+
+test('a failed acting-user lookup prevents both writes', async () => {
+  const writes = mockApi({ resourceLookupStatus: 500 });
+  const result = await append(email);
+  expect(result.isError).toBe(true);
+  expect(result.content[0]?.text).toMatch(/identity could not be verified.*Nothing was created/);
+  expect(writes).toEqual([]);
+});
+
+test('more than one active resource with the email prevents both writes', async () => {
+  const writes = mockApi({ resources: [{ id: 77, email, isActive: true }, { id: 78, email, isActive: true }] });
+  const result = await append(email);
+  expect(result.isError).toBe(true);
+  expect(result.content[0]?.text).toMatch(/identity could not be verified.*Nothing was created/);
+  expect(writes).toEqual([]);
+});
+
+test('a 403 with an explicit impersonation ID never falls back to the API user', async () => {
+  const writes = mockApi({ denial: { status: 403, detail: 'Forbidden', forHeader: '88' } });
+  const result = await append(email, 88);
+  expect(result.isError).toBeFalsy();
+  const { data } = JSON.parse(result.content[0]!.text);
+  expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false });
+  expect(data.resolutionWriteUnconfirmed).toBeUndefined();
+  expect(data.warning).toMatch(/was NOT updated/);
+  expect(writes).toEqual([
+    { route: 'POST /TimeEntries', impersonation: '88' },
+    { route: operation, impersonation: '88' },
+  ]);
 });

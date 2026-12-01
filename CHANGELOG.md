@@ -2,7 +2,7 @@
 
 ### Security
 
-- The Resolution append in `autotask_create_time_entry` now requires a verified acting-user identity before creating the time entry. A denied impersonated ticket edit leaves the time entry intact and reports that the Resolution update was rejected. The append never retries as the API user.
+- **Attribution on the Resolution append path.** With acting-user impersonation, `autotask_create_time_entry` with `appendToResolution: true` now requires a verified acting-user identity before creating the time entry, and the Resolution write never falls back to the API user. A refused impersonated edit leaves the time entry intact and reports that the Resolution was not updated; a structured 500 that only mentions impersonation is reported as unconfirmed, because Autotask doesn't guarantee it wasn't applied. This covers the append path only; other write paths keep their best-effort impersonation.
 
 ### Documentation
 

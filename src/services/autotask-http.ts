@@ -679,11 +679,25 @@ export class AutotaskHttpClient {
     if (opts.signal?.aborted) throw abortError(method, path);
 
     if (!response.ok) {
-      if (opts.requireCallerIdentity && opts.impersonation?.source === 'email' &&
-          classifyImpersonationRejection(response.status, text)) {
-        throw new CallerEditPermissionError(
-          'ticket_edit_denied', errorDetail(text), response.status, opts.ticketId,
-        );
+      if (opts.requireCallerIdentity && opts.impersonation?.source === 'email') {
+        const verdict = classifyImpersonationRejection(response.status, text);
+        // A 4xx (or the structured "adequate permissions" 500) is a refusal:
+        // nothing was written. A structured 500 that only mentions
+        // impersonation may still have been applied, so it is reported as an
+        // ordinary 500 (write state unknown), never as "not updated".
+        if (verdict === 'retry') {
+          throw new CallerEditPermissionError(
+            'ticket_edit_denied', errorDetail(text), response.status, opts.ticketId,
+          );
+        }
+        if (verdict === 'suppress') {
+          const err = new Error(
+            `Autotask ${method} ${path} failed: HTTP ${response.status}: ${errorDetail(text)} ` +
+              '(the answer mentions impersonation; Autotask does not guarantee a 500 was not applied)'
+          );
+          (err as Error & { status?: number }).status = response.status;
+          throw err;
+        }
       }
       // A 401 against a relative (zone-resolved) path — as opposed to an
       // absolute pageDetails.nextPageUrl, which is already baked to a host
