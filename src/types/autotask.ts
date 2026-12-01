@@ -5,6 +5,7 @@ export interface AutotaskCompany {
   id?: number;
   companyName?: string;
   companyType?: number;
+  classification?: number;
   phone?: string;
   address1?: string;
   address2?: string;
@@ -472,6 +473,7 @@ export interface AutotaskProduct {
   unitCost?: number;
   isActive?: boolean;
   isSerialized?: boolean;
+  periodType?: number;
   [key: string]: any;
 }
 
@@ -519,6 +521,7 @@ export interface AutotaskQuoteItem {
   expenseID?: number;
   shippingID?: number;
   quoteItemType?: number;
+  periodType?: number;
   sortOrderID?: number;
   totalEffectiveTax?: number;
   averageDiscount?: number;
@@ -681,6 +684,7 @@ export interface AutotaskQueryOptions {
   searchTerm?: string;
   companyID?: number;
   isActive?: boolean | number;
+  classification?: number;
 }
 
 // Extended query options for more advanced queries

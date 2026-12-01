@@ -7,7 +7,7 @@
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter } from './autotask-http';
+import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -163,7 +163,7 @@ export class AutotaskService {
    */
   async initialize(): Promise<void> {
     try {
-      const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
+      const { username, secret, integrationCode, apiUrl, impersonationResourceId, actingUserEmail } = this.config.autotask;
 
       if (!username || !secret || !integrationCode) {
         throw new Error('Missing required Autotask credentials: username, secret, and integrationCode are required');
@@ -179,7 +179,8 @@ export class AutotaskService {
         integrationCode,
         apiUrl,
         this.logger,
-        impersonationResourceId
+        impersonationResourceId,
+        impersonationResourceId === undefined ? actingUserEmail : undefined
       );
       this.logger.info('Autotask HTTP client initialized successfully');
     } catch (error) {
@@ -234,6 +235,9 @@ export class AutotaskService {
       }
       if (options.isActive !== undefined) {
         filters.push({ op: 'eq', field: 'isActive', value: options.isActive });
+      }
+      if (options.classification !== undefined && options.classification !== null) {
+        filters.push({ op: 'eq', field: 'classification', value: options.classification });
       }
 
       const page = Math.max(1, options.page || 1);
@@ -542,7 +546,10 @@ export class AutotaskService {
       resolution: ticket.resolution && ticket.resolution.length > maxNotesLength
         ? ticket.resolution.substring(0, maxNotesLength) + '... [truncated]'
         : ticket.resolution,
-      userDefinedFields: [],
+      // WYREAI-527: UDFs were fetched but blanked here, so the default
+      // (fullDetails:false) response hid them. Keep the ones that hold a
+      // value, trimmed, and drop the empty ones that make up most of the list.
+      userDefinedFields: optimizeUserDefinedFields(ticket.userDefinedFields),
       ...(ticket.purchaseOrderNumber && {
         purchaseOrderNumber: ticket.purchaseOrderNumber.length > 50
           ? ticket.purchaseOrderNumber.substring(0, 50) + '...'
@@ -2741,13 +2748,22 @@ export class AutotaskService {
         throw new Error('quoteID is required to create a quote item');
       }
 
+      // Autotask rejects Product(1) lines without a periodType. Take it from the
+      // product's catalog entry, as the Autotask UI does, else One-Time(1).
+      let periodType = item.periodType;
+      if (periodType == null && quoteItemType === 1) {
+        const product = item.productID ? await this.getProduct(item.productID) : null;
+        periodType = product?.periodType ?? 1;
+      }
+
       const quoteItem = {
         unitDiscount: 0,
         lineDiscount: 0,
         percentageDiscount: 0,
         isOptional: false,
         ...item,
-        quoteItemType: item.quoteItemType || quoteItemType,
+        quoteItemType,
+        periodType,
       };
       this.logger.debug('Creating quote item:', quoteItem);
       // QuoteItems are child of Quotes: POST /Quotes/{quoteId}/Items
@@ -3049,7 +3065,13 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       this.logger.debug('Creating service call ticket:', data);
-      const id = await http.create('ServiceCallTickets', data);
+      // ServiceCallTickets is a child of ServiceCalls: Autotask only accepts creates
+      // on the parent route. The flat POST /ServiceCallTickets returns an IIS HTML 404.
+      const serviceCallID = data.serviceCallID;
+      if (typeof serviceCallID !== 'number') {
+        throw new Error('serviceCallID is required to link a ticket to a service call');
+      }
+      const id = await http.childCreate('ServiceCalls', serviceCallID, 'Tickets', data);
       this.logger.info(`Service call ticket created with ID: ${id}`);
       return id;
     } catch (error) {
@@ -3062,7 +3084,16 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Deleting service call ticket ${id}`);
-      await http.delete('ServiceCallTickets', id);
+      // Child entity: deletes go through DELETE /ServiceCalls/{serviceCallID}/Tickets/{id}.
+      const [row] = await http.query<AutotaskServiceCallTicket>(
+        'ServiceCallTickets',
+        [{ op: 'eq', field: 'id', value: id }],
+        { maxRecords: 1 }
+      );
+      if (!row || typeof row.serviceCallID !== 'number') {
+        throw new Error(`Service call ticket ${id} not found`);
+      }
+      await http.childDelete('ServiceCalls', row.serviceCallID, 'Tickets', id);
       this.logger.info(`Service call ticket ${id} deleted`);
     } catch (error) {
       this.logger.error(`Failed to delete service call ticket ${id}:`, error);
@@ -3101,7 +3132,13 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       this.logger.debug('Creating service call ticket resource:', data);
-      const id = await http.create('ServiceCallTicketResources', data);
+      // ServiceCallTicketResources is a child of ServiceCallTickets:
+      // POST /ServiceCallTickets/{serviceCallTicketID}/Resources.
+      const serviceCallTicketID = data.serviceCallTicketID;
+      if (typeof serviceCallTicketID !== 'number') {
+        throw new Error('serviceCallTicketID is required to assign a resource to a service call ticket');
+      }
+      const id = await http.childCreate('ServiceCallTickets', serviceCallTicketID, 'Resources', data);
       this.logger.info(`Service call ticket resource created with ID: ${id}`);
       return id;
     } catch (error) {
@@ -3114,7 +3151,16 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Deleting service call ticket resource ${id}`);
-      await http.delete('ServiceCallTicketResources', id);
+      // Child entity: DELETE /ServiceCallTickets/{serviceCallTicketID}/Resources/{id}.
+      const [row] = await http.query<AutotaskServiceCallTicketResource>(
+        'ServiceCallTicketResources',
+        [{ op: 'eq', field: 'id', value: id }],
+        { maxRecords: 1 }
+      );
+      if (!row || typeof row.serviceCallTicketID !== 'number') {
+        throw new Error(`Service call ticket resource ${id} not found`);
+      }
+      await http.childDelete('ServiceCallTickets', row.serviceCallTicketID, 'Resources', id);
       this.logger.info(`Service call ticket resource ${id} deleted`);
     } catch (error) {
       this.logger.error(`Failed to delete service call ticket resource ${id}:`, error);
@@ -3162,11 +3208,16 @@ export class AutotaskService {
   // Field info / picklists
   // =====================================================
 
-  async getFieldInfo(entityType: string): Promise<FieldInfo[]> {
+  /**
+   * Field metadata (incl. picklist values) for an entity. `opts.signal` is
+   * optional; aborting it cancels the lookup (rejects with an AbortError,
+   * nothing is cached).
+   */
+  async getFieldInfo(entityType: string, opts?: { signal?: AbortSignal }): Promise<FieldInfo[]> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting field info for entity: ${entityType}`);
-      const { fields: rawFields } = await http.fieldInfo(entityType);
+      const { fields: rawFields } = await http.fieldInfo(entityType, opts);
       return rawFields.map((field: any): FieldInfo => ({
         name: field.name,
         dataType: field.dataType,
@@ -3192,7 +3243,11 @@ export class AutotaskService {
         picklistParentValueField: field.picklistParentValueField,
       }));
     } catch (error) {
-      this.logger.error(`Failed to get field info for ${entityType}:`, error);
+      if (isAbortError(error)) {
+        this.logger.debug(`Field info lookup for ${entityType} was cancelled`);
+      } else {
+        this.logger.error(`Failed to get field info for ${entityType}:`, error);
+      }
       throw error;
     }
   }
@@ -3253,3 +3308,24 @@ export class AutotaskService {
 // for tooling that may not see usage inside AutotaskHttpClient (it's used
 // there). This re-export is harmless.
 export { resolveAutotaskApiUrl };
+
+const MAX_OPTIMIZED_UDF_VALUE_LENGTH = 200;
+const OPTIMIZED_UDF_TRUNCATION_MARKER = '... [truncated]';
+
+/** Non-empty UDFs only, each value capped for the optimized (non-full) ticket view. */
+function optimizeUserDefinedFields(udfs: AutotaskTicket['userDefinedFields']): NonNullable<AutotaskTicket['userDefinedFields']> {
+  if (!Array.isArray(udfs)) return [];
+  return udfs
+    .filter((u) => u && typeof u.name === 'string' && u.value !== undefined && u.value !== null && String(u.value).trim() !== '')
+    .map((u) => {
+      const value = String(u.value);
+      return {
+        name: u.name,
+        // The cap includes the marker, so a truncated value is exactly 200 chars.
+        value: value.length > MAX_OPTIMIZED_UDF_VALUE_LENGTH
+          ? value.substring(0, MAX_OPTIMIZED_UDF_VALUE_LENGTH - OPTIMIZED_UDF_TRUNCATION_MARKER.length)
+            + OPTIMIZED_UDF_TRUNCATION_MARKER
+          : value,
+      };
+    });
+}
