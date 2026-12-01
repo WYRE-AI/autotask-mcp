@@ -8,6 +8,7 @@ import { AutotaskRateLimitError } from '../src/services/autotask-http';
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
 import { AutotaskService } from '../src/services/autotask.service';
 import { Logger } from '../src/utils/logger';
+import { _resetTenantCacheStore, type MappingCache, type MappingService } from '../src/utils/mapping.service';
 import type { McpServerConfig } from '../src/types/mcp';
 
 const logger = new Logger('error');
@@ -187,6 +188,27 @@ describe('PicklistCache shared store', () => {
       });
     } finally {
       now.mockRestore();
+    }
+  });
+
+  it.each([false, true])('a timed-out joiner reuses fresh replacement fields (signalled: %s)', async (signalled) => {
+    jest.useFakeTimers();
+    try {
+      void new PicklistCache(logger, jest.fn().mockReturnValue(new Promise<FieldInfo[]>(() => {})), 'k').lookupFields('Tickets');
+      const load = jest.fn().mockResolvedValue(fields('New'));
+      const first = new PicklistCache(logger, load, 'k').lookupFields('Tickets');
+      await jest.advanceTimersByTimeAsync(2_000);
+      const signal = signalled ? new AbortController().signal : undefined;
+      const joined = new PicklistCache(logger, load, 'k').lookupFields('Tickets', signal ? { signal } : undefined);
+      await jest.advanceTimersByTimeAsync(8_000);
+      expect(await first).toEqual({ fields: fields('New') });
+      expect(load).toHaveBeenCalledTimes(1);
+
+      await jest.advanceTimersByTimeAsync(2_000);
+      expect(await joined).toEqual({ fields: fields('New') });
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
     }
   });
 
@@ -378,6 +400,39 @@ describe('PicklistCache shared store', () => {
     }
   });
 
+  it('keeps a longer Retry-After when a concurrent signalled load fails', async () => {
+    let rejectOwn!: (error: Error) => void;
+    const load = jest.fn()
+      .mockResolvedValueOnce(fields('Old'))
+      .mockReturnValueOnce(new Promise<FieldInfo[]>((_, reject) => (rejectOwn = reject)))
+      .mockRejectedValueOnce(new AutotaskRateLimitError('HTTP 429', 120))
+      .mockResolvedValueOnce(fields('New'));
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const cache = () => new PicklistCache(logger, load, 'k');
+      await cache().getFields('Tickets');
+      const expiredAt = 1_000 + TTL_MS;
+      now.mockReturnValue(expiredAt);
+      const own = cache().lookupFields('Tickets', { signal: new AbortController().signal });
+      const retryAt = expiredAt + 120_000;
+      const limited = { fields: fields('Old'), unavailable: { status: 429, rateLimitedUntil: retryAt } };
+      expect(await cache().lookupFields('Tickets')).toEqual(limited);
+
+      rejectOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
+      expect(await own).toEqual(limited);
+
+      now.mockReturnValue(expiredAt + 31_000);
+      expect(await cache().lookupFields('Tickets')).toEqual(limited);
+      expect(load).toHaveBeenCalledTimes(3);
+
+      now.mockReturnValue(retryAt);
+      expect(await cache().lookupFields('Tickets')).toEqual({ fields: fields('New') });
+      expect(load).toHaveBeenCalledTimes(4);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('caps the shared store, evicting the least recently used entry', async () => {
     const load = jest.fn().mockImplementation(async (entity: string) => fields(entity));
     const keep = new PicklistCache(logger, load, 'keep');
@@ -403,6 +458,21 @@ describe('AutotaskToolHandler', () => {
   const cacheOf = (svc: AutotaskService) =>
     (new AutotaskToolHandler(svc, logger) as unknown as { picklistCache: PicklistCache }).picklistCache;
   const creds = { username: 'api@example.com', secret: 's3cret', integrationCode: 'CODE' };
+
+  describe('mapping cache', () => {
+    beforeEach(() => _resetTenantCacheStore());
+
+    it('shares the cache only when the full credentials match', async () => {
+      const mappingCacheOf = async (svc: AutotaskService) => {
+        const handler = new AutotaskToolHandler(svc, logger, true);
+        const mapping = await (handler as unknown as { getMappingService(): Promise<MappingService> }).getMappingService();
+        return (mapping as unknown as { cache: MappingCache }).cache;
+      };
+      const first = await mappingCacheOf(service(creds));
+      expect(await mappingCacheOf(service(creds))).toBe(first);
+      expect(await mappingCacheOf(service({ ...creds, secret: 'guess' }))).not.toBe(first);
+    });
+  });
 
   it('reuses field info across per-request handlers with the same credentials', async () => {
     const first = service(creds);

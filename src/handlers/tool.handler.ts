@@ -19,6 +19,13 @@ import { buildTicketSearchParams } from './intent-router.js';
 // fanned out in small batches rather than all at once (see enhanceItems).
 const DEFAULT_ENHANCE_CONCURRENCY = 3;
 
+const PICKLIST_LOOKUP_TOOLS = new Set([
+  'autotask_list_queues',
+  'autotask_list_ticket_statuses',
+  'autotask_list_ticket_priorities',
+  'autotask_get_field_info',
+]);
+
 function resolveEnhanceConcurrency(raw: string | undefined): number {
   const parsed = parseInt(raw ?? '', 10);
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_ENHANCE_CONCURRENCY;
@@ -177,15 +184,13 @@ export class AutotaskToolHandler {
     if (!this.mappingService) {
       // Per-toolHandler MappingService instance. In gateway mode this
       // toolHandler is created per-request (see McpServer.buildPerRequestHandlers),
-      // so each tenant gets a MappingService bound to its own AutotaskService —
-      // company/resource caches cannot leak across tenants. The tenantKey
-      // lets same-tenant instances share warmed cache DATA across requests
-      // (keyed by credential, so isolation still holds) — without it, every
-      // request re-walked the tenant's full company list, stalling responses
-      // past the gateway timeout on large tenants.
+      // so each instance is bound to its request's AutotaskService. The same
+      // credential HMAC used by the picklist store lets matching requests
+      // share warmed company/resource names and avoid repeating the full
+      // company walk, which can exceed the gateway timeout on large tenants.
       this.mappingService = await MappingService.create(this.autotaskService, this.logger, {
         lazyLoading: this.lazyLoading,
-        tenantKey: this.autotaskService.getTenantKey() ?? undefined,
+        tenantKey: this.autotaskService.getPicklistStoreKey() ?? undefined,
       });
     }
     return this.mappingService;
@@ -1959,7 +1964,7 @@ export class AutotaskToolHandler {
     } catch (error) {
       this.logger.error(`Tool execution failed for ${name}:`, error);
       // Surface rate-limit errors with a typed envelope so LLM clients can
-      // distinguish them from generic failures and stop retrying. Issue #91.
+      // distinguish them from generic failures and follow tool-specific retry guidance. Issue #91.
       if (error instanceof AutotaskRateLimitError) {
         return errorToolResult({
           error_type: 'rate_limited',
@@ -1967,7 +1972,9 @@ export class AutotaskToolHandler {
           retry_after_seconds: error.retryAfterSeconds,
           tool: name,
           // Belt-and-suspenders for LLM clients that don't parse error_type.
-          instruction: 'Do not retry this call. Ask the user to narrow the query (e.g. filter by date range, company, or ticket ID) before issuing another Autotask request.',
+          instruction: PICKLIST_LOOKUP_TOOLS.has(name)
+            ? `Wait ${error.retryAfterSeconds} seconds (retry_after_seconds), then retry this call once.`
+            : 'Do not retry this call. Ask the user to narrow the query (e.g. filter by date range, company, or ticket ID) before issuing another Autotask request.',
         });
       }
       return errorToolResult({

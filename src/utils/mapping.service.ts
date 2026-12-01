@@ -33,15 +33,14 @@ export interface MappingResult {
 const WARM_WAIT_BUDGET_MS = 2_500;
 
 /**
- * Cross-request cache store, keyed by tenant (lowercased API username).
+ * Cross-request cache store, keyed by tenant credential HMAC
+ * (see AutotaskService.getPicklistStoreKey).
  *
  * In gateway mode a new MappingService is constructed per request; without
  * this store every request re-ran the full company pre-warm (30s+ on large
  * tenants), stalling responses past the gateway timeout. Sharing the DATA
- * keyed by tenant credential keeps requests fast while preserving the
- * per-tenant isolation that the per-instance design exists to guarantee
- * (incident 2026-06-03): two tenants can never share a store entry because
- * the key IS the tenant identity.
+ * across requests with matching credentials keeps requests fast while
+ * preserving isolation between credential sets (incident 2026-06-03).
  */
 const tenantCacheStore = new Map<string, MappingCache>();
 

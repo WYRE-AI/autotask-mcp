@@ -239,12 +239,15 @@ export class PicklistCache {
     // Re-insert so Map order tracks recency for eviction.
     this.cache.delete(key);
     this.cache.set(key, cached);
-    const current = cached.failure ? { fields: cached.fields, unavailable: cached.failure } : { fields: cached.fields };
-    const expired = now - cached.loadedAt >= PICKLIST_TTL_MS;
-    const backingOff = cached.retryAfter !== undefined && now < cached.retryAfter;
-    if (!expired || backingOff) return current;
-    if (this.liveLoad(key, now)) return current; // another caller is refreshing it
+    if (this.canReuse(cached, now) || this.liveLoad(key, now)) {
+      return cached.failure ? { fields: cached.fields, unavailable: cached.failure } : { fields: cached.fields };
+    }
     return this.refresh(key, entityType, cached.fields, now, signal);
+  }
+
+  private canReuse(entry: CachedFields, now: number): boolean {
+    return now - entry.loadedAt < PICKLIST_TTL_MS
+      || (entry.retryAfter !== undefined && now < entry.retryAfter);
   }
 
   /** The in-flight load for `key`, unless there is none or it looks dead. */
@@ -295,7 +298,8 @@ export class PicklistCache {
    * left alone. Otherwise an authorization denial (401/403) drops the entry
    * and its fallback, so credentials Autotask now refuses stop being served
    * what they loaded before; any other failure backs off and serves the last
-   * good copy.
+   * good copy. If the entry already has a later retry deadline, keep it and
+   * report the failure associated with that deadline.
    */
   private settleFailure(key: string, failure: FieldsUnavailable, stale: FieldInfo[] | undefined, mayWrite: boolean): FieldsLookup {
     const entry = this.cache.get(key);
@@ -305,7 +309,11 @@ export class PicklistCache {
       return { fields: [], unavailable: failure };
     }
     if (entry && mayWrite) {
-      entry.retryAfter = retryDeadline(failure);
+      const deadline = retryDeadline(failure);
+      if (entry.retryAfter !== undefined && entry.retryAfter > deadline) {
+        return entry.failure ? { fields: entry.fields, unavailable: entry.failure } : { fields: entry.fields };
+      }
+      entry.retryAfter = deadline;
       entry.failure = failure;
     }
     return { fields: entry?.fields ?? stale ?? [], unavailable: failure };
@@ -336,8 +344,8 @@ export class PicklistCache {
   /**
    * Wait on a load another caller started, for at most JOIN_WAIT_MS: it may
    * belong to a request whose I/O was cancelled and never settle. Past that,
-   * start a fresh load, which replaces the stalled one, or join a newer load
-   * if someone else already replaced it.
+   * reuse cached fields that are fresh or still in backoff. Otherwise start
+   * a fresh load or join a replacement that's already in flight.
    */
   private async join(
     live: InFlight,
@@ -356,11 +364,16 @@ export class PicklistCache {
     } finally {
       clearTimeout(timer);
     }
+    const now = Date.now();
+    const cached = this.cache.get(key);
+    if (cached && this.canReuse(cached, now)) {
+      return cached.failure ? { fields: cached.fields, unavailable: cached.failure } : { fields: cached.fields };
+    }
     // The stalled load may hold a last good copy this caller never saw (its entry was evicted).
     const fallback = stale ?? live.stale;
     if (signal) return this.ownLoad(key, entityType, fallback, signal);
-    if (this.loading.get(key) === live) return this.startLoad(key, entityType, fallback, Date.now());
-    return this.refresh(key, entityType, fallback, Date.now());
+    if (this.loading.get(key) === live) return this.startLoad(key, entityType, fallback, now);
+    return this.refresh(key, entityType, fallback, now);
   }
 
   private store(key: string, fields: FieldInfo[]): void {
