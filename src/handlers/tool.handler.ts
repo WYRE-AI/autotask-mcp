@@ -1254,6 +1254,9 @@ export class AutotaskToolHandler {
         }
         // appendToResolution is not a TimeEntries field: strip it so it never
         // reaches the POST body (Autotask rejects unknown fields).
+        if (a.appendToResolution !== undefined && typeof a.appendToResolution !== 'boolean') {
+          throw new Error('appendToResolution must be a boolean (true or false). Nothing was created.');
+        }
         const appendToResolution = a.appendToResolution === true;
         delete a.appendToResolution;
         if (appendToResolution && (!a.ticketID || a.taskID)) {

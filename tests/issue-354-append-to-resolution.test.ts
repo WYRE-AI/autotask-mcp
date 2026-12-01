@@ -171,6 +171,17 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(payload(result).data).toBe(4242);
   });
 
+  test.each([
+    ['string "true"', 'true'],
+    ['number 1', 1],
+  ])('non-boolean appendToResolution (%s) is rejected before any network call', async (_l, flag) => {
+    const fetchMock = mockApi();
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs, appendToResolution: flag });
+    expect(result.isError).toBe(true);
+    expect(payload(result).error).toMatch(/appendToResolution must be a boolean/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   test('taskID is rejected before any network call', async () => {
     const fetchMock = mockApi();
     const result = await makeHandler().callTool('autotask_create_time_entry', {
