@@ -61,7 +61,13 @@ import { McpServerConfig } from '../types/mcp';
 import { Logger } from '../utils/logger';
 import { FieldInfo, PicklistValue } from './picklist.cache';
 
-const PICKLIST_HMAC_KEY = randomBytes(32);
+let picklistHmacKey: Buffer | undefined;
+
+function picklistHmacKeyBytes(): Buffer {
+  // Workers forbid random values in global scope. Generate the key on first
+  // use and reuse it for the lifetime of this isolate or Node process.
+  return (picklistHmacKey ??= randomBytes(32));
+}
 
 /**
  * Default "match all" filter required by Autotask for unconstrained queries.
@@ -170,7 +176,7 @@ export class AutotaskService {
     const credential = [username.toLowerCase(), integrationCode, apiUrl ?? '', secret]
       .map((field) => `${field.length}:${field}`)
       .join('');
-    const fingerprint = createHmac('sha256', PICKLIST_HMAC_KEY)
+    const fingerprint = createHmac('sha256', picklistHmacKeyBytes())
       .update(credential, 'utf16le')
       .digest('hex');
     return impersonationResourceId === undefined ? fingerprint : `${fingerprint}#as:${impersonationResourceId}`;

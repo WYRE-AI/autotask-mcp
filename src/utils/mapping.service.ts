@@ -31,6 +31,8 @@ export interface MappingResult {
  * subsequent requests.
  */
 const WARM_WAIT_BUDGET_MS = 2_500;
+const TENANT_CACHE_MAX_ENTRIES = 500;
+const TENANT_CACHE_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 
 /**
  * Cross-request cache store, keyed by tenant credential HMAC
@@ -41,8 +43,11 @@ const WARM_WAIT_BUDGET_MS = 2_500;
  * tenants), stalling responses past the gateway timeout. Sharing the DATA
  * across requests with matching credentials keeps requests fast while
  * preserving isolation between credential sets (incident 2026-06-03).
+ * Lookups drop entries idle for more than two hours and keep at most 500
+ * credential sets, evicting the least recently accessed first. Existing
+ * instances keep their cache objects after eviction.
  */
-const tenantCacheStore = new Map<string, MappingCache>();
+const tenantCacheStore = new Map<string, { cache: MappingCache; lastAccess: number }>();
 
 /**
  * Reset the tenant cache store. Intended for tests only.
@@ -51,17 +56,33 @@ export function _resetTenantCacheStore(): void {
   tenantCacheStore.clear();
 }
 
+/** Return the number of tenant cache entries. Intended for tests only. */
+export function _tenantCacheStoreSize(): number {
+  return tenantCacheStore.size;
+}
+
 function tenantCacheFor(tenantKey: string): MappingCache {
-  let entry = tenantCacheStore.get(tenantKey);
-  if (!entry) {
-    entry = {
-      companies: new Map<number, string>(),
-      resources: new Map<number, string>(),
-      lastUpdated: { companies: null, resources: null },
-    };
-    tenantCacheStore.set(tenantKey, entry);
+  const now = Date.now();
+  for (const [key, entry] of tenantCacheStore) {
+    if (now - entry.lastAccess > TENANT_CACHE_IDLE_TTL_MS) {
+      tenantCacheStore.delete(key);
+    }
   }
-  return entry;
+
+  const cache = tenantCacheStore.get(tenantKey)?.cache ?? {
+    companies: new Map<number, string>(),
+    resources: new Map<number, string>(),
+    lastUpdated: { companies: null, resources: null },
+  };
+  tenantCacheStore.delete(tenantKey);
+  tenantCacheStore.set(tenantKey, { cache, lastAccess: now });
+
+  while (tenantCacheStore.size > TENANT_CACHE_MAX_ENTRIES) {
+    const oldest = tenantCacheStore.keys().next();
+    if (oldest.done) break;
+    tenantCacheStore.delete(oldest.value);
+  }
+  return cache;
 }
 
 export class MappingService {
