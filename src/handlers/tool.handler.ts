@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
-import { AutotaskRateLimitError } from '../services/autotask-http.js';
+import { AutotaskRateLimitError, AUTOTASK_MAX_PAGE_SIZE } from '../services/autotask-http.js';
 import { PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
@@ -1904,9 +1904,13 @@ export class AutotaskToolHandler {
 
         // Automated note types by label (picklist IDs are tenant-specific).
         // Falls back to the common system IDs only if the picklist can't be read.
+        // Inactive values are kept on purpose: old notes still carry them, and
+        // getPicklistValues would drop them.
         let automatedNoteTypes = new Set<number>([2, 13]);
         try {
-          const noteTypes = await this.picklistCache.getPicklistValues('TicketNotes', 'noteType');
+          const fields = await this.picklistCache.getFields('TicketNotes');
+          const noteTypeField = fields.find(f => f.name.toLowerCase() === 'notetype');
+          const noteTypes = noteTypeField?.isPickList ? (noteTypeField.picklistValues ?? []) : [];
           if (noteTypes.length > 0) {
             automatedNoteTypes = new Set(
               noteTypes
@@ -1944,7 +1948,7 @@ export class AutotaskToolHandler {
             // a ticket still waiting on us as not awaiting a response.
             let notes: any[];
             try {
-              notes = await s.searchTicketNotes(ticket.id, { pageSize: 100 });
+              notes = await s.searchTicketNotes(ticket.id, { pageSize: AUTOTASK_MAX_PAGE_SIZE });
             } catch (error) {
               const status = vendorStatus(error);
               return {
@@ -1957,6 +1961,21 @@ export class AutotaskToolHandler {
                 awaitingResponse: null,
                 unclassified: true,
                 noteFetchError: status !== undefined ? `Note lookup failed (HTTP ${status})` : 'Note lookup failed',
+              };
+            }
+            // A note read returns one page, oldest notes first. A full page may
+            // be missing the newest notes, so don't classify from it.
+            if (notes.length >= AUTOTASK_MAX_PAGE_SIZE) {
+              return {
+                ticketId: ticket.id,
+                ticketNumber: ticket.ticketNumber,
+                title: ticket.title,
+                status: ticket.status,
+                companyID: ticket.companyID,
+                assignedResourceID: ticket.assignedResourceID ?? null,
+                awaitingResponse: null,
+                unclassified: true,
+                noteFetchError: `Ticket has ${AUTOTASK_MAX_PAGE_SIZE}+ notes; not classified from a partial history`,
               };
             }
             let lastInbound: any = null;
