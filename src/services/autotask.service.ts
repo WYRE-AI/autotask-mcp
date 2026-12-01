@@ -7,7 +7,7 @@
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter } from './autotask-http';
+import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -163,7 +163,7 @@ export class AutotaskService {
    */
   async initialize(): Promise<void> {
     try {
-      const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
+      const { username, secret, integrationCode, apiUrl, impersonationResourceId, actingUserEmail } = this.config.autotask;
 
       if (!username || !secret || !integrationCode) {
         throw new Error('Missing required Autotask credentials: username, secret, and integrationCode are required');
@@ -179,7 +179,8 @@ export class AutotaskService {
         integrationCode,
         apiUrl,
         this.logger,
-        impersonationResourceId
+        impersonationResourceId,
+        impersonationResourceId === undefined ? actingUserEmail : undefined
       );
       this.logger.info('Autotask HTTP client initialized successfully');
     } catch (error) {
@@ -234,6 +235,9 @@ export class AutotaskService {
       }
       if (options.isActive !== undefined) {
         filters.push({ op: 'eq', field: 'isActive', value: options.isActive });
+      }
+      if (options.classification !== undefined && options.classification !== null) {
+        filters.push({ op: 'eq', field: 'classification', value: options.classification });
       }
 
       const page = Math.max(1, options.page || 1);
@@ -3204,11 +3208,16 @@ export class AutotaskService {
   // Field info / picklists
   // =====================================================
 
-  async getFieldInfo(entityType: string): Promise<FieldInfo[]> {
+  /**
+   * Field metadata (incl. picklist values) for an entity. `opts.signal` is
+   * optional; aborting it cancels the lookup (rejects with an AbortError,
+   * nothing is cached).
+   */
+  async getFieldInfo(entityType: string, opts?: { signal?: AbortSignal }): Promise<FieldInfo[]> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting field info for entity: ${entityType}`);
-      const { fields: rawFields } = await http.fieldInfo(entityType);
+      const { fields: rawFields } = await http.fieldInfo(entityType, opts);
       return rawFields.map((field: any): FieldInfo => ({
         name: field.name,
         dataType: field.dataType,
@@ -3234,7 +3243,11 @@ export class AutotaskService {
         picklistParentValueField: field.picklistParentValueField,
       }));
     } catch (error) {
-      this.logger.error(`Failed to get field info for ${entityType}:`, error);
+      if (isAbortError(error)) {
+        this.logger.debug(`Field info lookup for ${entityType} was cancelled`);
+      } else {
+        this.logger.error(`Failed to get field info for ${entityType}:`, error);
+      }
       throw error;
     }
   }
