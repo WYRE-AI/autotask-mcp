@@ -3002,7 +3002,8 @@ export const TOOL_DEFINITIONS: McpTool[] = [
       'reading notes ticket by ticket. Reads each candidate ticket\'s notes and decides direction by ' +
       'author — a note written by a client contact is inbound, one written by a resource is outbound — ' +
       'ignoring system/workflow notes, internal-only notes, and auto-replies. A ticket is awaiting us ' +
-      'only when the most recent substantive note is inbound. Narrow the scan with statusIds ' +
+      'only when the most recent substantive note is inbound. Tickets whose notes fail to load are ' +
+      'listed under unclassified, not dropped. Narrow the scan with statusIds ' +
       '(from autotask_list_ticket_statuses) on a large board.',
     annotations: {
       title: 'Tickets awaiting our response',

@@ -1813,7 +1813,9 @@ export class AutotaskToolHandler {
           for (const status of await this.picklistCache.getTicketStatuses()) {
             statusLabels.set(Number(status.value), String(status.label));
           }
-        } catch { /* proceed without labels */ }
+        } catch (error) {
+          this.logger.debug('Ticket status labels unavailable; proceeding without them:', error);
+        }
 
         // Resolve company/resource names once across every clustered ticket,
         // then regroup by cluster.
@@ -1896,13 +1898,31 @@ export class AutotaskToolHandler {
           ? openTickets.filter(t => statusIds.includes(Number(t.status)))
           : openTickets;
         const truncated = candidates.length > maxTickets;
+        // searchTickets stops at 500 rows, so a full page means the open set
+        // may be larger than what was considered.
+        const fetchCapped = openTickets.length >= 500;
+
+        // Automated note types by label (picklist IDs are tenant-specific).
+        // Falls back to the common system IDs only if the picklist can't be read.
+        let automatedNoteTypes = new Set<number>([2, 13]);
+        try {
+          const noteTypes = await this.picklistCache.getPicklistValues('TicketNotes', 'noteType');
+          if (noteTypes.length > 0) {
+            automatedNoteTypes = new Set(
+              noteTypes
+                .filter(v => /notification|workflow/i.test(String(v.label ?? '')))
+                .map(v => Number(v.value))
+            );
+          }
+        } catch (error) {
+          this.logger.debug('TicketNotes noteType picklist unavailable; using default automated note types:', error);
+        }
 
         // A note written by a client contact is inbound; one written by a
         // resource is outbound. Automated notes and internal-only work notes
         // are neither — counting them would hide a client still waiting.
         const isAutomated = (note: any): boolean => {
-          // 2 = Service Desk Notification, 13 = Workflow Rule.
-          if (note.noteType === 2 || note.noteType === 13) return true;
+          if (automatedNoteTypes.has(Number(note.noteType))) return true;
           if (/^\s*(automatic reply|auto-?reply|undeliverable|out of office|read:)/i.test(String(note.title ?? ''))) return true;
           return /out of office|automatic reply|this is an automated/i.test(String(note.description ?? ''));
         };
@@ -1920,7 +1940,25 @@ export class AutotaskToolHandler {
           candidates.slice(0, maxTickets),
           this.enhanceConcurrency,
           async (ticket: any) => {
-            const notes = await s.searchTicketNotes(ticket.id, { pageSize: 100 }).catch(() => [] as any[]);
+            // A failed note read must not pass as "no notes": that would mark
+            // a ticket still waiting on us as not awaiting a response.
+            let notes: any[];
+            try {
+              notes = await s.searchTicketNotes(ticket.id, { pageSize: 100 });
+            } catch (error) {
+              const status = vendorStatus(error);
+              return {
+                ticketId: ticket.id,
+                ticketNumber: ticket.ticketNumber,
+                title: ticket.title,
+                status: ticket.status,
+                companyID: ticket.companyID,
+                assignedResourceID: ticket.assignedResourceID ?? null,
+                awaitingResponse: null,
+                unclassified: true,
+                noteFetchError: status !== undefined ? `Note lookup failed (HTTP ${status})` : 'Note lookup failed',
+              };
+            }
             let lastInbound: any = null;
             let lastOutbound: any = null;
             let substantiveNoteCount = 0;
@@ -1958,8 +1996,11 @@ export class AutotaskToolHandler {
           .filter((r): r is PromiseFulfilledResult<any> => r.status === 'fulfilled')
           .map(r => r.value);
 
+        const unclassified = scanned.filter(r => r.unclassified);
+        const classified = scanned.filter(r => !r.unclassified);
+
         // Oldest wait first — the most overdue at the top.
-        const awaitingResponse = await this.enhanceItems(scanned.filter(r => r.awaitingResponse));
+        const awaitingResponse = await this.enhanceItems(classified.filter(r => r.awaitingResponse));
         awaitingResponse.sort((x: any, y: any) =>
           String(x.lastInbound?.date ?? '~').localeCompare(String(y.lastInbound?.date ?? '~')));
 
@@ -1968,21 +2009,31 @@ export class AutotaskToolHandler {
           counts: {
             awaitingResponse: awaitingResponse.length,
             ticketsScanned: scanned.length,
+            unclassified: unclassified.length,
             candidates: candidates.length,
             openTicketsConsidered: openTickets.length,
           },
           statusIds: statusIds ?? 'all-open',
           truncated,
         };
+        if (unclassified.length > 0) {
+          result.unclassified = await this.enhanceItems(unclassified);
+        }
+        if (fetchCapped) {
+          result.possiblyIncomplete = 'Open-ticket fetch hit the 500-ticket page cap — scope by queueID or companyID for a complete scan.';
+        }
         if (a.includeReplied === true) {
-          result.repliedLast = await this.enhanceItems(scanned.filter(r => !r.awaitingResponse));
+          result.repliedLast = await this.enhanceItems(classified.filter(r => !r.awaitingResponse));
         }
 
         const scope = a.queueID != null ? `queue ${a.queueID}` : a.companyID != null ? `company ${a.companyID}` : 'all open tickets';
         const cap = truncated ? ` (capped at ${maxTickets} of ${candidates.length} candidates — raise maxTickets to scan more)` : '';
         return {
           result,
-          message: `${awaitingResponse.length} ticket(s) awaiting our response in ${scope}; scanned ${scanned.length}${cap}.`,
+          message:
+            `${awaitingResponse.length} ticket(s) awaiting our response in ${scope}; scanned ${scanned.length}${cap}` +
+            (unclassified.length > 0 ? `; ${unclassified.length} ticket(s) could not be classified because their notes failed to load` : '') +
+            (fetchCapped ? ' (scan may be incomplete: 500-ticket cap hit)' : '') + '.',
         };
       }],
 

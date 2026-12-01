@@ -26,6 +26,17 @@ const RAW_REQUEST_TOOL = 'autotask_raw_request';
 /** The only HTTP method `autotask_raw_request` may use in read-only mode. */
 const READ_ONLY_RAW_METHOD = 'GET';
 
+/**
+ * Decides which tools a server may expose and run.
+ *
+ * With `readOnly` false the policy allows everything. With `readOnly` true it
+ * blocks every write tool (`autotask_create_*`, `autotask_update_*`,
+ * `autotask_delete_*`) and limits `autotask_raw_request` to GET, both in
+ * `tools/list` and at dispatch. The allowlist only reopens tools in read-only
+ * mode: naming a write tool (or `autotask_raw_request`, for all methods)
+ * enables just that tool. Names that aren't write tools are reported by
+ * `ineffective`, since there's nothing for them to reopen.
+ */
 export class WritePolicy {
   private readonly allowlist: ReadonlySet<string>;
 

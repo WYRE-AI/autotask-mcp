@@ -261,6 +261,61 @@ describe('autotask_tickets_awaiting_response', () => {
     expect(parsed.data.counts.candidates).toBe(3);
   });
 
+  test('a failed note lookup is reported as unclassified, never as "not awaiting"', async () => {
+    const { handler, service } = buildHandler();
+    jest.spyOn(service, 'searchTickets').mockResolvedValue([openTicket] as any);
+    jest.spyOn(service, 'searchTicketNotes').mockRejectedValue(
+      Object.assign(new Error('Autotask GET failed: HTTP 503'), { status: 503 })
+    );
+
+    const result = await handler.callTool('autotask_tickets_awaiting_response', { includeReplied: true });
+    const parsed = parse(result);
+
+    expect(parsed.data.counts.awaitingResponse).toBe(0);
+    expect(parsed.data.counts.unclassified).toBe(1);
+    expect(parsed.data.unclassified[0]).toMatchObject({ ticketId: 1, noteFetchError: 'Note lookup failed (HTTP 503)' });
+    expect(parsed.data.repliedLast).toEqual([]);
+    expect(parsed.message).toMatch(/1 ticket\(s\) could not be classified/);
+  });
+
+  test('a full 500-ticket fetch is flagged as possibly incomplete', async () => {
+    const { handler, service } = buildHandler();
+    const board = Array.from({ length: 500 }, (_, i) => ({ ...openTicket, id: i + 1 }));
+    mockBoard(service, [], board);
+
+    const parsed = parse(await handler.callTool('autotask_tickets_awaiting_response', { maxTickets: 1 }));
+
+    expect(parsed.data.possiblyIncomplete).toMatch(/500-ticket page cap/);
+    expect(parsed.message).toMatch(/500-ticket cap hit/);
+  });
+
+  test('automated note types come from the tenant picklist labels', async () => {
+    const { handler, service } = buildHandler();
+    jest.spyOn((handler as any).picklistCache, 'getPicklistValues').mockResolvedValue([
+      { value: '7', label: 'Service Desk Notification', isActive: true },
+      { value: '13', label: 'Task Detail', isActive: true },
+    ]);
+    mockBoard(service, [
+      { id: 1, createDateTime: '2026-09-01T09:00:00Z', createdByContactID: 55, description: 'Still broken?' },
+      // 7 is this tenant's notification type, so it is not a reply.
+      { id: 2, createDateTime: '2026-09-02T09:00:00Z', noteType: 7, createdByResourceID: 100, description: 'Notification sent' },
+    ]);
+    expect(parse(await handler.callTool('autotask_tickets_awaiting_response', {})).data.counts.awaitingResponse).toBe(1);
+
+    jest.restoreAllMocks();
+    const second = buildHandler();
+    jest.spyOn((second.handler as any).picklistCache, 'getPicklistValues').mockResolvedValue([
+      { value: '7', label: 'Service Desk Notification', isActive: true },
+      { value: '13', label: 'Task Detail', isActive: true },
+    ]);
+    mockBoard(second.service, [
+      { id: 1, createDateTime: '2026-09-01T09:00:00Z', createdByContactID: 55, description: 'Still broken?' },
+      // 13 is an ordinary note type here, so a resource writing it is a reply.
+      { id: 2, createDateTime: '2026-09-02T09:00:00Z', noteType: 13, createdByResourceID: 100, description: 'Fixed' },
+    ]);
+    expect(parse(await second.handler.callTool('autotask_tickets_awaiting_response', {})).data.counts.awaitingResponse).toBe(0);
+  });
+
   test('includeReplied returns the tickets where we answered last', async () => {
     const { handler, service } = buildHandler();
     mockBoard(service, [
