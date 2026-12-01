@@ -95,16 +95,21 @@ function buildServer(host: string, mode: 'env' | 'gateway' = 'env'): AutotaskMcp
   );
 }
 
-async function listen(host: string, mode: 'env' | 'gateway' = 'env'): Promise<{
+function listen(host: string, mode: 'env' | 'gateway' = 'env') {
+  return listenServer(buildServer(host, mode));
+}
+
+async function listenServer(server: AutotaskMcpServer): Promise<{
+  server: AutotaskMcpServer;
   port: number;
   address: string;
   close: () => Promise<void>;
 }> {
-  const server = buildServer(host, mode);
   await server.start();
   const bound = server.boundHttpAddress();
   if (!bound) throw new Error('HTTP server did not bind a TCP port');
   return {
+    server,
     port: bound.port,
     address: bound.address,
     close: () => server.stop(),
@@ -263,6 +268,27 @@ describe('HTTP startup', () => {
   });
 
   describe('MCP_ALLOW_UNAUTHENTICATED_HTTP', () => {
+    it.each([
+      { label: 'empty', secret: '' },
+      { label: 'whitespace-only', secret: '   ' },
+    ])('warns and starts with a $label CONDUIT_S2S_SECRET', async ({ secret }) => {
+      process.env.CONDUIT_S2S_SECRET = secret;
+      process.env.MCP_ALLOW_UNAUTHENTICATED_HTTP = '1';
+      const logs = captureStderr();
+      const server = buildServer('127.0.0.1');
+      try {
+        await listenServer(server);
+        expect(logs.text()).toContain(
+          'SECURITY WARNING: CONDUIT_S2S_SECRET is set but empty while MCP_ALLOW_UNAUTHENTICATED_HTTP=1. ' +
+            'If this deployment is meant to use X-Gateway-S2S, the secret was not provisioned and /mcp is running ' +
+            'UNAUTHENTICATED. Check /health (httpAuth).'
+        );
+      } finally {
+        logs.restore();
+        await server.stop();
+      }
+    });
+
     it('starts in env mode with a security warning and honors an explicit MCP_HTTP_HOST', async () => {
       process.env.MCP_ALLOW_UNAUTHENTICATED_HTTP = '1';
       process.env.MCP_HTTP_HOST = '0.0.0.0';
@@ -277,6 +303,7 @@ describe('HTTP startup', () => {
         expect(text).toContain('MCP_ALLOW_UNAUTHENTICATED_HTTP=1');
         expect(text).toContain('0.0.0.0:');
         expect(text).toContain('configured Autotask API user');
+        expect(text).not.toContain('CONDUIT_S2S_SECRET is set but empty');
         expect(text).not.toContain('MCP_HTTP_HOST is not set');
         assertNoSecrets(text);
       } finally {
@@ -572,13 +599,113 @@ describe('HTTP /mcp authentication', () => {
     try {
       const response = await fetch(`http://127.0.0.1:${server.port}/health`);
       const text = await response.text();
-      const body = JSON.parse(text) as { status?: string; authMode?: string };
+      const body = JSON.parse(text) as { status?: string; authMode?: string; httpAuth?: string };
       expect(response.status).toBe(200);
       expect(body.status).toBe('ok');
       expect(body.authMode).toBe('gateway');
+      expect(body.httpAuth).toBe('s2s');
       assertNoSecrets(text);
     } finally {
       await server.close();
     }
+  });
+});
+
+it('reports unauthenticated-http on /health for direct env deployments', async () => {
+  process.env.MCP_ALLOW_UNAUTHENTICATED_HTTP = '1';
+  const server = await listen('127.0.0.1');
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/health`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'ok', authMode: 'env', httpAuth: 'unauthenticated-http' });
+  } finally {
+    await server.close();
+  }
+});
+
+describe('X-Impersonation-Resource-Id over HTTP', () => {
+  beforeEach(() => {
+    process.env.AUTH_MODE = 'env';
+  });
+
+  it.each([
+    { mode: 'unauthenticated-http', flag: 'MCP_ALLOW_UNAUTHENTICATED_HTTP' },
+    { mode: 'insecure-dev', flag: 'MCP_ALLOW_INSECURE_DEV' },
+  ] as const)('uses env-configured handlers in $mode', async ({ flag }) => {
+    process.env[flag] = '1';
+    const server = buildServer('127.0.0.1');
+    const create = jest.spyOn(server, 'createRequestServer');
+    try {
+      const { port } = await listenServer(server);
+      create.mockClear();
+      const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'POST',
+        headers: mcpHeaders({ 'x-impersonation-resource-id': '4242' }),
+        body: toolsList,
+      });
+      expect(response.status).toBe(200);
+      await mcpBody(response);
+      expect(create).toHaveBeenCalled();
+      for (const [credentials] of create.mock.calls) {
+        expect(credentials).toBeUndefined();
+      }
+    } finally {
+      create.mockRestore();
+      await server.stop();
+    }
+  });
+
+  describe('s2s', () => {
+    beforeEach(() => {
+      process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
+    });
+
+    it('uses the requested resource ID after verifying X-Gateway-S2S', async () => {
+      const server = buildServer('127.0.0.1');
+      const create = jest.spyOn(server, 'createRequestServer');
+      try {
+        const { port } = await listenServer(server);
+        create.mockClear();
+        const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers: mcpHeaders({
+            'x-impersonation-resource-id': '4242',
+            'x-gateway-s2s': mintS2sHeader(S2S_SECRET),
+          }),
+          body: toolsList,
+        });
+        expect(response.status).toBe(200);
+        await mcpBody(response);
+        expect(create).toHaveBeenCalledWith(expect.objectContaining({ impersonationResourceId: 4242 }));
+      } finally {
+        create.mockRestore();
+        await server.stop();
+      }
+    });
+
+    it.each([
+      { label: 'missing', signingSecret: undefined },
+      { label: 'invalid', signingSecret: 'wrong-secret' },
+    ])('rejects a $label X-Gateway-S2S header before creating a request server', async ({ signingSecret }) => {
+      const server = buildServer('127.0.0.1');
+      const create = jest.spyOn(server, 'createRequestServer');
+      try {
+        const { port } = await listenServer(server);
+        create.mockClear();
+        const headers = mcpHeaders({ 'x-impersonation-resource-id': '4242' });
+        if (signingSecret !== undefined) headers['x-gateway-s2s'] = mintS2sHeader(signingSecret);
+        const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers,
+          body: toolsList,
+        });
+        expect(response.status).toBe(401);
+        await response.text();
+        expect(create).not.toHaveBeenCalled();
+      } finally {
+        create.mockRestore();
+        await server.stop();
+      }
+    });
   });
 });

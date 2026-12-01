@@ -307,9 +307,11 @@ Where the resource ID comes from:
 | Mode | Source | Fallback |
 |------|--------|----------|
 | `AUTH_MODE=gateway` | `X-Impersonation-Resource-Id` on that request | None. Resource IDs are tenant-specific, so an env default is never applied to gateway requests. |
-| `AUTH_MODE=env`, HTTP | `X-Impersonation-Resource-Id` on that request (only after `X-Gateway-S2S` verifies; ignored under `MCP_ALLOW_UNAUTHENTICATED_HTTP` or `MCP_ALLOW_INSECURE_DEV`) | `AUTOTASK_IMPERSONATION_RESOURCE_ID` |
+| `AUTH_MODE=env`, Node HTTP | `X-Impersonation-Resource-Id` on that request, only when `X-Gateway-S2S` is enforced and verifies | `AUTOTASK_IMPERSONATION_RESOURCE_ID` |
 | `AUTH_MODE=env`, Cloudflare Worker | `AUTOTASK_IMPERSONATION_RESOURCE_ID` only | None. The Worker route has no `X-Gateway-S2S` check, so a caller-supplied header is not honored there. |
 | `AUTH_MODE=env`, stdio | `AUTOTASK_IMPERSONATION_RESOURCE_ID` | None |
+
+Node HTTP ignores `X-Impersonation-Resource-Id` in the `unauthenticated-http` and `insecure-dev` modes and uses the env default.
 
 A per-request value builds a fresh service for that request only, so it never carries over to another request. Values that aren't positive integers are ignored with a warning. If Autotask rejects an impersonated call, the error says which resource was being impersonated and the call is not retried as the API user.
 
@@ -388,6 +390,7 @@ Some single-tenant deployments run the container directly, on a private containe
 - It binds `MCP_HTTP_HOST` only when that variable is set explicitly. The container image does not set it, so a container needs `MCP_HTTP_HOST=0.0.0.0` as a second deliberate setting; without it, the listener stays on `127.0.0.1`.
 - Requests that carry a browser `Origin` header are rejected with HTTP 403, so web pages cannot call the server through the permissive CORS policy. Server-side MCP clients and gateways are unaffected.
 - Startup logs a security warning with the bound address.
+- If `CONDUIT_S2S_SECRET` is set to an empty or whitespace-only value, startup continues and logs an additional error-level warning about possible secret provisioning failure. Check `/health` for `httpAuth: "unauthenticated-http"`.
 
 **Anyone who can reach the listener can call every tool with the permissions of the configured Autotask API user.** Use this mode only when firewall rules or network policy (for example a Kubernetes `NetworkPolicy` or an internal-only Docker network) limit access to the trusted MCP client, never publish the port on a public interface, and prefer an Autotask API user with the least privilege your workflows need.
 
@@ -611,7 +614,7 @@ CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" MCP_TRANSPORT=http MCP_HTTP_PORT=8080 n
 
 The HTTP transport exposes:
 - `POST /mcp` — MCP Streamable HTTP endpoint. Requires `X-Gateway-S2S` when `CONDUIT_S2S_SECRET` is set. See [X-Gateway-S2S signing](#x-gateway-s2s-signing).
-- `GET /health` — Unauthenticated health check (returns `{"status":"ok"}`). Does not read credentials.
+- `GET /health` — Unauthenticated health check. Node HTTP returns `status: "ok"` along with fields including `authMode` (`env` or `gateway`) and `httpAuth` (`s2s`, `insecure-dev`, or `unauthenticated-http`). The endpoint does not read credentials.
 
 Clients must send requests to `/mcp` with `Accept: application/json, text/event-stream` headers per the MCP Streamable HTTP specification.
 
@@ -773,7 +776,7 @@ npm test -- tests/autotask-service.test.ts
 | `AUTOTASK_IMPERSONATION_CACHE_TTL_MS` | ❌ | `900000` | How long an acting-user email → resource match is cached (per tenant and email). |
 | `AUTOTASK_IMPERSONATION_MISS_TTL_MS` | ❌ | `300000` | How long a no-match, ambiguous or inactive lookup is cached. |
 | `AUTOTASK_IMPERSONATION_REJECTED_TTL_MS` | ❌ | `21600000` | How long acting-user impersonation stays off for a user and operation after Autotask refuses it. |
-| `AUTOTASK_IMPERSONATION_RESOURCE_ID` | ❌ | unset | Env mode only. Default Autotask resource ID to impersonate, sent as Autotask's `ImpersonationResourceId` header on every call so notes, time entries and other supported writes are attributed to that resource. Must be a positive integer; anything else is ignored with a warning. Over HTTP, a per-request `X-Impersonation-Resource-Id` header overrides it for that request only. Ignored in gateway mode, where each request supplies its own. See [Impersonation](#impersonation). |
+| `AUTOTASK_IMPERSONATION_RESOURCE_ID` | ❌ | unset | Env mode only. Default Autotask resource ID to impersonate, sent as Autotask's `ImpersonationResourceId` header on every call so notes, time entries and other supported writes are attributed to that resource. Must be a positive integer; anything else is ignored with a warning. On Node HTTP with `X-Gateway-S2S` enforced, `X-Impersonation-Resource-Id` can override it for a verified request. Ignored in gateway mode, where each request supplies its own. See [Impersonation](#impersonation). |
 | `MCP_SERVER_NAME` | ❌ | `autotask-mcp` | MCP server name |
 | `MCP_TRANSPORT` | ❌ | `stdio` | Transport type (`stdio` or `http`) |
 | `MCP_HTTP_PORT` | ❌ | `8080` | HTTP transport port |

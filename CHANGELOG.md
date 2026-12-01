@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Security
+
+- Node HTTP honors `X-Impersonation-Resource-Id` only after S2S verification. `/health` reports `httpAuth`, and unauthenticated startup warns when `CONDUIT_S2S_SECRET` is set but empty or whitespace-only.
+
 ### Documentation
 
 - **Impersonation docs** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). The README's acting-user section now has:

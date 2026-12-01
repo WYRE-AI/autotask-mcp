@@ -86,10 +86,9 @@ export class AutotaskMcpServer {
   public requestFactory(
     opts: {
       /**
-       * Honor a per-request X-Impersonation-Resource-Id in env mode. Only safe
-       * when the transport authenticates the caller first (the Node HTTP path
-       * requires X-Gateway-S2S). The Cloudflare Worker has no such ingress
-       * check, so it passes false and uses only the env default.
+       * Honor a per-request X-Impersonation-Resource-Id in env mode. Defaults
+       * to false. Enable only when the transport authenticates the caller
+       * first, as Node HTTP does when it enforces X-Gateway-S2S.
        */
       allowEnvImpersonationHeader?: boolean;
       /**
@@ -102,7 +101,7 @@ export class AutotaskMcpServer {
     } = {}
   ): McpServerFactory {
     const isGatewayMode = this.envConfig?.auth?.mode === 'gateway';
-    const allowEnvImpersonationHeader = opts.allowEnvImpersonationHeader ?? true;
+    const allowEnvImpersonationHeader = opts.allowEnvImpersonationHeader ?? false;
     const trustActingUserEmail = opts.trustActingUserEmail ?? false;
     return (ctx) => {
       let credentials: GatewayCredentials | undefined;
@@ -398,7 +397,8 @@ export class AutotaskMcpServer {
    * The secret value is never written to logs.
    */
   private resolveHttpAuth(): { s2sSecret: string; mode: HttpAuthMode } {
-    const trimmed = (process.env.CONDUIT_S2S_SECRET ?? '').trim();
+    const configuredSecret = process.env.CONDUIT_S2S_SECRET;
+    const trimmed = (configuredSecret ?? '').trim();
     const usable = isUsableConduitS2sSecret(trimmed);
     const placeholder = !usable && trimmed.length > 0;
 
@@ -434,6 +434,13 @@ export class AutotaskMcpServer {
             'CONDUIT_S2S_SECRET to run without service-to-service authentication.'
         );
         process.exit(1);
+      }
+      if (configuredSecret !== undefined && trimmed.length === 0) {
+        this.logger.error(
+          'SECURITY WARNING: CONDUIT_S2S_SECRET is set but empty while MCP_ALLOW_UNAUTHENTICATED_HTTP=1. ' +
+            'If this deployment is meant to use X-Gateway-S2S, the secret was not provisioned and /mcp is running ' +
+            'UNAUTHENTICATED. Check /health (httpAuth).'
+        );
       }
       return { s2sSecret: '', mode: 'unauthenticated-http' };
     }
@@ -572,6 +579,7 @@ export class AutotaskMcpServer {
           version: getServerVersion(this.envConfig?.server?.version),
           mcpTransport: 'http',
           authMode: isGatewayMode ? 'gateway' : 'env',
+          httpAuth: httpAuthMode,
           timestamp: new Date().toISOString()
         }));
         return;
