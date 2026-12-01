@@ -390,6 +390,10 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         title: {
           type: 'string',
           
+        },
+        isActive: {
+          type: 'boolean',
+          description: 'Whether the contact is active. Defaults to true.'
         }
       },
       required: ['companyID', 'firstName', 'lastName']
