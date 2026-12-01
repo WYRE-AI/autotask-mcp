@@ -1667,7 +1667,7 @@ export class AutotaskService {
   async createTask(task: Partial<AutotaskTask>): Promise<number> {
     const http = await this.ensureClient();
     try {
-      this.logger.debug('Creating task:', task);
+      this.logger.debug('Creating task:', { fields: Object.keys(task ?? {}) });
       if (!task.projectID) {
         throw new Error('projectID is required to create a task');
       }
@@ -1684,7 +1684,7 @@ export class AutotaskService {
   async updateTask(id: number, updates: Partial<AutotaskTask>): Promise<void> {
     const http = await this.ensureClient();
     try {
-      this.logger.debug(`Updating task ${id}:`, updates);
+      this.logger.debug(`Updating task ${id}:`, { fields: Object.keys(updates ?? {}) });
       if (!updates.projectID) {
         throw new Error('projectID is required to update a task');
       }
