@@ -12,7 +12,9 @@ import { mapWithConcurrency } from '../utils/concurrency.js';
 import { findDuplicateClusters } from '../utils/duplicates.js';
 import { WritePolicy } from '../utils/write-policy.js';
 import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
-import { buildTicketCard } from './card.builder.js';
+import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
+import { vendorStatus } from '../utils/vendor-error.js';
+import { buildTicketSearchParams } from './intent-router.js';
 
 // Default concurrency for company/resource name enrichment. Autotask allows
 // only a handful of concurrent API threads per integration, so enrichment is
@@ -24,6 +26,26 @@ function resolveEnhanceConcurrency(raw: string | undefined): number {
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_ENHANCE_CONCURRENCY;
 }
 
+// WYREAI-372: tool schemas mixed companyID/companyId/CompanyID across the
+// fleet; schemas now advertise the single canonical `companyID` only, but
+// existing callers on the old casings must keep working. Accept any of the
+// three on input and normalize to `companyID` (mirrored back onto the other
+// two keys so any handler code still reading the old names also sees the
+// value) before the args object reaches a handler. Explicitly preserves
+// `0` — WYRE Technology's own Autotask company id is 0, and a value check
+// here (rather than a `||`/truthy merge) is exactly the class of bug
+// WYREAI-373 is about.
+// Upper bound on the optional company picklist-label lookup in
+// autotask_get_company, so a stalled field-info request never holds back the
+// already-fetched company record.
+const COMPANY_LABEL_DEADLINE_MS = 5000;
+
+function normalizeCompanyIdAlias(args: Record<string, any>): Record<string, any> {
+  const provided = [args.companyID, args.companyId, args.CompanyID].find(v => v !== undefined);
+  if (provided === undefined) return args;
+  return { ...args, companyID: provided, companyId: provided, CompanyID: provided };
+}
+
 // Fields accepted by autotask_create_ticket / autotask_update_ticket.
 // Keep this list in sync with the tool definitions in tool.definitions.ts.
 const TICKET_WRITABLE_FIELDS = [
@@ -33,6 +55,7 @@ const TICKET_WRITABLE_FIELDS = [
   'status',
   'priority',
   'assignedResourceID',
+  'assignedResourceRoleID',
   'contactID',
   'queueID',
   'dueDateTime',
@@ -47,6 +70,40 @@ const TICKET_WRITABLE_FIELDS = [
   'projectID',
   'ticketAdditionalContacts',
   'resolution',
+  'userDefinedFields'
+] as const;
+
+// Fields accepted by autotask_update_opportunity, in Autotask's own casing.
+// Keep this list in sync with the tool definition in tool.definitions.ts.
+const OPPORTUNITY_WRITABLE_FIELDS = [
+  'title',
+  'description',
+  'status',
+  'stage',
+  'probability',
+  'projectedCloseDate',
+  'ownerResourceID',
+  'contactID',
+  'opportunityCategoryID',
+  'nextStep',
+  'winReason',
+  'winReasonDetail',
+  'lossReason',
+  'lossReasonDetail',
+  'useQuoteTotals',
+  'amount',
+  'cost',
+  'onetimeRevenue',
+  'onetimeCost',
+  'monthlyRevenue',
+  'monthlyCost',
+  'quarterlyRevenue',
+  'quarterlyCost',
+  'semiannualRevenue',
+  'semiannualCost',
+  'yearlyRevenue',
+  'yearlyCost',
+  'totalAmountMonths',
   'userDefinedFields'
 ] as const;
 
@@ -86,6 +143,12 @@ export interface McpToolResult {
     type: 'text';
     text: string;
   }>;
+  /**
+   * SEP-1865: the full result payload (e.g. `{ message, data }` for
+   * ticket-detail results), distinct from the short human-readable summary
+   * in `content`. Callers needing the full data must read this field.
+   */
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -110,7 +173,7 @@ export class AutotaskToolHandler {
     this.writePolicy = WritePolicy.fromEnv();
     this.picklistCache = new PicklistCache(
       logger,
-      (entityType) => this.autotaskService.getFieldInfo(entityType)
+      (entityType, opts) => this.autotaskService.getFieldInfo(entityType, opts)
     );
   }
 
@@ -174,6 +237,108 @@ export class AutotaskToolHandler {
     } catch (error) {
       this.logger.debug('Enhancement failed, returning original items:', error);
       return items;
+    }
+  }
+
+  /**
+   * Best-effort picklist labels for a Companies record. Uses the cached field
+   * info directly (not getPicklistValues) so inactive values still label an
+   * existing record. Never throws and never waits longer than
+   * COMPANY_LABEL_DEADLINE_MS: on failure or timeout the caller gets no labels
+   * and still returns the raw record.
+   */
+  private async resolveCompanyPicklistLabels(company: Record<string, any>): Promise<Record<string, string>> {
+    const labels: Record<string, string> = {};
+    let timer: NodeJS.Timeout | undefined;
+    const controller = new AbortController();
+    try {
+      const lookup = this.picklistCache.getFields('Companies', { signal: controller.signal });
+      lookup.catch(() => undefined); // the abort rejection after the deadline must not go unhandled
+      const fields = await Promise.race([
+        lookup,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            // Cancel the HTTP request so it frees its tenant concurrency slot.
+            controller.abort();
+            resolve(null);
+          }, COMPANY_LABEL_DEADLINE_MS);
+          timer.unref?.();
+        }),
+      ]);
+      if (fields === null) {
+        this.logger.debug(`Company picklist label lookup exceeded ${COMPANY_LABEL_DEADLINE_MS}ms; returning the record without labels`);
+        return labels;
+      }
+      if (!fields || fields.length === 0) {
+        // PicklistCache turns a vendor failure into [] and caches it forever;
+        // drop that so the next call retries instead of never labelling again.
+        this.picklistCache.clearCache('Companies');
+        return labels;
+      }
+      for (const field of fields) {
+        if (!field?.isPickList || !field.name) continue;
+        const value = company[field.name];
+        if (value === undefined || value === null) continue;
+        const match = field.picklistValues?.find(v => String(v.value) === String(value));
+        if (match?.label) labels[field.name] = match.label;
+      }
+    } catch (error) {
+      const status = (error as { status?: number } | null)?.status;
+      const detail = error instanceof Error ? error.message : String(error);
+      // Best-effort enrichment: warn (with HTTP status when known) and still
+      // return the raw record; never surface this as an isError result.
+      this.logger.warn(
+        `Company picklist label lookup failed${status !== undefined ? ` (HTTP ${status})` : ''}: ${detail}`
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return labels;
+  }
+
+  /**
+   * Best-effort lookup of a ticket's linked configuration item, reduced to the
+   * fields that identify it. Returns null (never throws) on any failure.
+   */
+  private async resolveLinkedConfigurationItem(id: number): Promise<Record<string, unknown> | null> {
+    try {
+      const ci = await this.autotaskService.getConfigurationItem(id);
+      if (!ci) return null;
+      const linked: Record<string, unknown> = { id };
+      for (const field of LINKED_CI_FIELDS) {
+        if (ci[field] !== undefined && ci[field] !== null && ci[field] !== '') linked[field] = ci[field];
+      }
+      return linked;
+    } catch (error) {
+      // Nonfatal: the ticket still returns, with the CI shown by ID only.
+      const status = vendorStatus(error);
+      this.logger.warn(
+        `Linked configuration item ${id} lookup failed${status !== undefined ? ` (HTTP ${status})` : ''}; returning the ticket with the CI ID only`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Best-effort lookup of a ticket's contact, reduced to name/email/phone.
+   * Returns null (never throws) on any failure.
+   */
+  private async resolveTicketContact(id: number): Promise<Record<string, unknown> | null> {
+    try {
+      const c = await this.autotaskService.getContact(id);
+      if (!c) return null;
+      const contact: Record<string, unknown> = { id };
+      const name = [c.firstName, c.lastName].filter(Boolean).join(' ').trim();
+      if (name) contact.name = name;
+      if (c.emailAddress) contact.emailAddress = c.emailAddress;
+      if (c.phone) contact.phone = c.phone;
+      return contact;
+    } catch (error) {
+      const status = vendorStatus(error);
+      this.logger.warn(
+        `Ticket contact ${id} lookup failed${status !== undefined ? ` (HTTP ${status})` : ''}; returning the ticket with the contact ID only`,
+      );
+      return null;
     }
   }
 
@@ -326,7 +491,10 @@ export class AutotaskToolHandler {
         return null;
       }
 
-      if (companies.length === 1 && companies[0].id) {
+      // WYREAI-373: a truthy check here would treat WYRE Technology's own
+      // company id (0) as "no unique match found" and fall through to the
+      // multi-result picker even though there's exactly one match.
+      if (companies.length === 1 && companies[0].id != null) {
         return companies[0].id;
       }
 
@@ -411,12 +579,12 @@ export class AutotaskToolHandler {
   /**
    * Route a natural-language intent to the best matching tool with pre-filled parameters.
    */
-  private routeIntent(rawIntent: string): {
+  private async routeIntent(rawIntent: string): Promise<{
     suggestedTool: string;
     suggestedParams: Record<string, any>;
     description: string;
     requiredParams: string[];
-  } {
+  }> {
     // Extract quoted strings from original (preserves case) before lowercasing
     const quotedStrings = rawIntent.match(/["']([^"']+)["']/g)?.map(s => s.slice(1, -1)) || [];
     const intent = rawIntent.toLowerCase();
@@ -450,13 +618,15 @@ export class AutotaskToolHandler {
     if (/\b(?:tickets?|issues?|requests?)\b/.test(intent)) {
       if (/\b(?:create|open|new|submit)\b/.test(intent)) {
         const params: Record<string, any> = {};
-        if (numbers[0]) params.companyId = numbers[0];
+        if (numbers[0] !== undefined) params.companyID = numbers[0];
         if (quotedStrings[0]) params.title = quotedStrings[0];
         return {
           suggestedTool: 'autotask_create_ticket',
           suggestedParams: params,
           description: 'Create a new service ticket',
-          requiredParams: [...(!params.companyId ? ['companyId'] : []), ...(!params.title ? ['title'] : [])],
+          // WYREAI-373: params.companyID === undefined, not a truthy check
+          // — WYRE Technology's own company id (0) is a valid provided value.
+          requiredParams: [...(params.companyID === undefined ? ['companyID'] : []), ...(!params.title ? ['title'] : [])],
         };
       }
       if (/\b(?:update|change|modify|edit|assign|reassign|close)\b/.test(intent)) {
@@ -497,19 +667,17 @@ export class AutotaskToolHandler {
           requiredParams: !params.ticketId ? ['ticketId'] : [],
         };
       }
-      // Default: search tickets
-      const params: Record<string, any> = {};
-      if (quotedStrings[0]) params.searchTerm = quotedStrings[0];
-      else if (/for\s+(\w[\w\s]*?)(?:\.|$|,)/i.test(intent)) {
-        const match = intent.match(/for\s+(\w[\w\s]*?)(?:\.|$|,)/i);
-        if (match) params.searchTerm = match[1].trim();
-      }
-      if (numbers[0]) params.companyID = numbers[0];
+      // Default: search tickets. searchTerm is a ticket-number prefix only —
+      // company names resolve to companyID (WYREAI-368).
+      const ticketSearch = await buildTicketSearchParams(
+        rawIntent,
+        (searchTerm) => this.autotaskService.searchCompanies({ searchTerm })
+      );
       return {
         suggestedTool: 'autotask_search_tickets',
-        suggestedParams: params,
+        suggestedParams: ticketSearch.suggestedParams,
         description: 'Search for tickets',
-        requiredParams: [],
+        requiredParams: ticketSearch.requiredParams,
       };
     }
 
@@ -532,7 +700,7 @@ export class AutotaskToolHandler {
           suggestedTool: 'autotask_create_quote',
           suggestedParams: params,
           description: 'Create a new quote',
-          requiredParams: [...(!params.name ? ['name'] : []), 'companyId'],
+          requiredParams: [...(!params.name ? ['name'] : []), 'companyID'],
         };
       }
       const params: Record<string, any> = {};
@@ -810,22 +978,43 @@ export class AutotaskToolHandler {
     return tools;
   }
 
-  /**
-   * Resolve the roleID for a ticket- or task-scoped time entry from the
-   * parent's assignedResourceRoleID. Used by autotask_create_time_entry when
-   * the caller didn't supply an explicit roleID.
-   */
-  private async resolveParentRoleID(kind: 'Ticket' | 'Task', id: number): Promise<number> {
+  private async loadParent(kind: 'Ticket' | 'Task', id: number): Promise<{ assignedResourceID?: number | null; assignedResourceRoleID?: number | null }> {
     const parent = kind === 'Ticket'
       ? await this.autotaskService.getTicket(id)
       : await this.autotaskService.getTask(id);
     if (parent === null) {
       throw new Error(`No ${kind} found matching "${id}"`);
     }
-    if (parent.assignedResourceRoleID === undefined) {
-      throw new Error(`No "assignedResourceRoleID" found for ${kind} "${id}" and no roleID provided`);
+    return parent as { assignedResourceID?: number | null; assignedResourceRoleID?: number | null };
+  }
+
+  /**
+   * The roleID for a ticket/task time entry when the caller named none.
+   *
+   * The parent's assigned role is only right when the parent is assigned to
+   * the SAME resource logging the time: a roleID must be one of the entry's
+   * resource's own roles, so a ticket assigned to a colleague contributes
+   * nothing. Everything else resolves from the resource's active roles.
+   */
+  private async resolveTimeEntryRoleID(a: Record<string, any>): Promise<number> {
+    const kind: 'Ticket' | 'Task' = a.taskID ? 'Task' : 'Ticket';
+    const parent = await this.loadParent(kind, a.taskID ?? a.ticketID);
+    if (parent.assignedResourceRoleID != null && parent.assignedResourceID === a.resourceID) {
+      return parent.assignedResourceRoleID;
     }
-    return parent.assignedResourceRoleID;
+    return this.autotaskService.resolveRoleForResource(a.resourceID);
+  }
+
+  /**
+   * Autotask refuses a ticket that names an assigned resource without that
+   * resource's role. Fill the role from the resource's own assignments (or
+   * the caller's role name) so a caller need not know role ids.
+   */
+  private async fillAssignedResourceRole(payload: Record<string, any>, roleName?: string): Promise<void> {
+    if (payload.assignedResourceID == null || payload.assignedResourceRoleID != null) {
+      return;
+    }
+    payload.assignedResourceRoleID = await this.autotaskService.resolveRoleForResource(payload.assignedResourceID, roleName);
   }
 
   /**
@@ -845,6 +1034,19 @@ export class AutotaskToolHandler {
       }],
 
       // Companies
+      ['autotask_get_company', async (a) => {
+        // companyID 0 is the root company: explicit checks, never truthy.
+        const id = a.companyID;
+        if (id === undefined || id === null || typeof id !== 'number' || !Number.isInteger(id) || id < 0) {
+          throw new Error('companyID is required and must be a non-negative integer');
+        }
+        const company = await s.getCompany(id);
+        if (company === null || company === undefined) return { result: null, message: '' };
+        const result: Record<string, any> = { ...company };
+        const picklistLabels = await this.resolveCompanyPicklistLabels(company as Record<string, any>);
+        if (Object.keys(picklistLabels).length > 0) result.picklistLabels = picklistLabels;
+        return { result, message: `Company ${id} retrieved successfully` };
+      }],
       ['autotask_search_companies', async (a) => {
         const r = await s.searchCompanies(a); return { result: r, message: `Found ${r.length} companies` };
       }],
@@ -876,8 +1078,12 @@ export class AutotaskToolHandler {
 
       // Tickets
       ['autotask_search_tickets', async (a) => {
-        // Elicitation for zero-filter ticket searches
-        const hasFilters = a.searchTerm || a.companyID || a.contactID || a.status !== undefined ||
+        // Elicitation for zero-filter ticket searches. WYREAI-373:
+        // a.companyID !== undefined, not truthy — WYRE Technology's own
+        // company id is 0, and a bare `|| a.companyID` treats that as "no
+        // filter provided," triggering an unwanted date-range elicitation
+        // and effectively dropping the company scope on the search.
+        const hasFilters = a.searchTerm || a.companyID !== undefined || a.contactID || a.status !== undefined ||
           a.priority !== undefined || a.queueID !== undefined ||
           a.assignedResourceID || a.unassigned || a.createdAfter || a.createdBefore || a.lastActivityAfter;
         if (!hasFilters && this.mcpServer) {
@@ -890,16 +1096,36 @@ export class AutotaskToolHandler {
         return { result: r, message: `Found ${r.length} tickets` };
       }],
       ['autotask_get_ticket_details', async (a) => {
-        const r = await s.getTicket(a.ticketID, a.fullDetails); return { result: r, message: 'Ticket details retrieved successfully' };
+        const r = await s.getTicket(a.ticketID, a.fullDetails);
+        // WYREAI-527: a ticket only carries configurationItemID, which tells
+        // the model nothing on its own. Resolve the linked CI (best-effort —
+        // a failed lookup must never fail the ticket fetch).
+        // The contact is resolved the same way so the model gets a name, not
+        // just contactID.
+        if (r) {
+          const [ci, contact] = await Promise.all([
+            typeof r.configurationItemID === 'number'
+              ? this.resolveLinkedConfigurationItem(r.configurationItemID)
+              : Promise.resolve(null),
+            typeof r.contactID === 'number'
+              ? this.resolveTicketContact(r.contactID)
+              : Promise.resolve(null),
+          ]);
+          if (ci) (r as Record<string, unknown>).configurationItem = ci;
+          if (contact) (r as Record<string, unknown>).contact = contact;
+        }
+        return { result: r, message: 'Ticket details retrieved successfully' };
       }],
       ['autotask_create_ticket', async (a) => {
         const payload = buildTicketPayload(a);
+        await this.fillAssignedResourceRole(payload, a.assignedResourceRoleName);
         const id = await s.createTicket(payload);
         return { result: id, message: `Successfully created ticket with ID: ${id}` };
       }],
       ['autotask_update_ticket', async (a) => {
         const { ticketId, ...rest } = a;
         const payload = buildTicketPayload(rest);
+        await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
         await s.updateTicket(ticketId, payload);
         return { result: ticketId, message: `Successfully updated ticket ${ticketId}` };
       }],
@@ -1028,14 +1254,18 @@ export class AutotaskToolHandler {
             delete a.category;
           }
         } else {
-          // for non-regular time entries a roleID must be set
-          // this defaults to ticketID.assignedResourceroleID or taskID.assignedResourceroleID but may be overridden
+          // A ticket/task time entry must carry a roleID, and it must be one
+          // of THIS resource's roles. Order: a role named by the caller; the
+          // parent's assigned role when the parent is assigned to this same
+          // resource; else the resource's own roles (their only one, or an
+          // error that lists them by name).
           if (!a.roleID) {
-            a.roleID = a.taskID
-              ? await this.resolveParentRoleID('Task', a.taskID)
-              : await this.resolveParentRoleID('Ticket', a.ticketID);
+            a.roleID = a.roleName
+              ? await s.resolveRoleForResource(a.resourceID, a.roleName)
+              : await this.resolveTimeEntryRoleID(a);
           }
         }
+        delete a.roleName;
         const id = await s.createTimeEntry(a); return { result: id, message: `Successfully created time entry with ID: ${id}` };
       }],
 
@@ -1081,6 +1311,26 @@ export class AutotaskToolHandler {
       // Resources
       ['autotask_search_resources', async (a) => {
         const r = await s.searchResources(a); return { result: r, message: `Found ${r.length} resources` };
+      }],
+      ['autotask_search_resource_roles', async (a) => {
+        let resourceId: number | undefined = a.resourceId;
+        if (resourceId === undefined && a.resourceName) {
+          const resource = await s.resolveResourceByName(a.resourceName);
+          if (!resource) {
+            throw new Error(`No resource found matching "${a.resourceName}"`);
+          }
+          resourceId = resource.id;
+        }
+        if (resourceId === undefined) {
+          throw new Error('Provide resourceId or resourceName.');
+        }
+        const r = await s.searchResourceRoles(resourceId, a.includeInactive === true);
+        return {
+          result: r,
+          message: r.length === 0
+            ? `Resource ${resourceId} has no ${a.includeInactive ? '' : 'active '}roles.`
+            : `Resource ${resourceId} holds ${r.length} role(s): ${r.map(x => `${x.roleName} (roleID ${x.roleID})`).join(', ')}`
+        };
       }],
 
       // Configuration Items
@@ -1256,6 +1506,20 @@ export class AutotaskToolHandler {
       ['autotask_search_ticket_attachments', async (a) => {
         const r = await s.searchTicketAttachments(a.ticketId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} ticket attachments` };
       }],
+      ['autotask_get_ticket_note_attachment', async (a) => {
+        const r = await s.getTicketNoteAttachment(a.ticketNoteId, a.attachmentId, {
+          includeData: a.includeData,
+          maxInlineBase64Bytes: a.maxInlineBase64Bytes,
+        });
+        if (!r) return { result: null, message: `No ticket note attachment found with ID ${a.attachmentId} on note ${a.ticketNoteId}` };
+        const message = r.dataOmittedReason
+          ? `Ticket note attachment retrieved (data omitted: oversized for inline transport)`
+          : 'Ticket note attachment retrieved successfully';
+        return { result: r, message };
+      }],
+      ['autotask_search_ticket_note_attachments', async (a) => {
+        const r = await s.searchTicketNoteAttachments(a.ticketNoteId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} ticket note attachments` };
+      }],
       ['autotask_create_ticket_attachment', async (a) => {
         // Never log `data` (base64 file bytes) — can be large / contain PII.
         const decodedBytes = typeof a.data === 'string'
@@ -1302,16 +1566,19 @@ export class AutotaskToolHandler {
         return { result: r, message: `Found ${r.length} quotes` };
       }],
       ['autotask_create_quote', async (a) => {
-        // Elicit company if not provided
-        if (!a.companyId && this.mcpServer) {
+        // Elicit company if not provided. WYREAI-373: `a.companyId === undefined`
+        // and `companyId !== null` (elicitCompanyId's own "not resolved" sentinel),
+        // not truthy checks — WYRE Technology's company id (0) is a real value
+        // both here and in whatever the user picks from the elicitation dialog.
+        if (a.companyId === undefined && this.mcpServer) {
           try {
             const companyId = await this.elicitCompanyId();
-            if (companyId) a = { ...a, companyId: companyId };
+            if (companyId !== null) a = { ...a, companyId: companyId };
           } catch { /* proceed without company */ }
         }
 
         // Elicit opportunity if not provided but company is known
-        if (!a.opportunityId && a.companyId && this.mcpServer) {
+        if (!a.opportunityId && a.companyId !== undefined && this.mcpServer) {
           try {
             const opps = await s.searchOpportunities({ companyId: a.companyId });
             if (opps.length > 0) {
@@ -1346,6 +1613,28 @@ export class AutotaskToolHandler {
       ['autotask_create_opportunity', async (a) => {
         const id = await s.createOpportunity({ title: a.title, companyID: a.companyId, ownerResourceID: a.ownerResourceId, status: a.status, stage: a.stage, projectedCloseDate: a.projectedCloseDate, startDate: a.startDate, probability: a.probability ?? 50, amount: a.amount ?? 0, cost: a.cost ?? 0, useQuoteTotals: a.useQuoteTotals ?? true, totalAmountMonths: a.totalAmountMonths, contactID: a.contactId, description: a.description, opportunityCategoryID: a.opportunityCategoryID });
         return { result: id, message: `Successfully created opportunity with ID: ${id}` };
+      }],
+      ['autotask_update_opportunity', async (a) => {
+        // create_opportunity advertises ownerResourceId/contactId, so accept
+        // those spellings here too rather than silently dropping them.
+        const args: Record<string, any> = {
+          ...a,
+          ownerResourceID: a.ownerResourceID ?? a.ownerResourceId,
+          contactID: a.contactID ?? a.contactId,
+        };
+        const updates: Record<string, any> = {};
+        // !== undefined, not truthy: status 0 (Not Ready To Buy), probability 0
+        // and a zeroed revenue line are all real values.
+        for (const key of OPPORTUNITY_WRITABLE_FIELDS) {
+          if (args[key] !== undefined) updates[key] = args[key];
+        }
+        if (Object.keys(updates).length === 0) {
+          throw new Error(
+            `autotask_update_opportunity: no updatable fields provided. Accepted fields: ${OPPORTUNITY_WRITABLE_FIELDS.join(', ')}`
+          );
+        }
+        await s.updateOpportunity(a.opportunityId, updates);
+        return { result: undefined, message: `Successfully updated opportunity ID: ${a.opportunityId}` };
       }],
 
       // Products
@@ -1392,7 +1681,7 @@ export class AutotaskToolHandler {
           } catch { /* proceed as cost-type item */ }
         }
 
-        const id = await s.createQuoteItem({ quoteID: a.quoteId, name: a.name, description: a.description, quantity: a.quantity, unitPrice: a.unitPrice, unitCost: a.unitCost, unitDiscount: a.unitDiscount, lineDiscount: a.lineDiscount, percentageDiscount: a.percentageDiscount, isOptional: a.isOptional, serviceID: a.serviceID, productID: a.productID, serviceBundleID: a.serviceBundleID, sortOrderID: a.sortOrderID, quoteItemType: a.quoteItemType });
+        const id = await s.createQuoteItem({ quoteID: a.quoteId, name: a.name, description: a.description, quantity: a.quantity, unitPrice: a.unitPrice, unitCost: a.unitCost, unitDiscount: a.unitDiscount, lineDiscount: a.lineDiscount, percentageDiscount: a.percentageDiscount, isOptional: a.isOptional, serviceID: a.serviceID, productID: a.productID, serviceBundleID: a.serviceBundleID, sortOrderID: a.sortOrderID, quoteItemType: a.quoteItemType, periodType: a.periodType });
         return { result: id, message: `Successfully created quote item with ID: ${id}` };
       }],
       ['autotask_update_quote_item', async (a) => {
@@ -1730,13 +2019,19 @@ export class AutotaskToolHandler {
         if (!handler) throw new Error(`Unknown tool: ${toolName}`);
         // Prevent recursive meta-tool calls
         if (toolName === 'autotask_execute_tool') throw new Error('Cannot recursively execute autotask_execute_tool');
-        return handler(toolArgs);
+        // Nested calls get the same companyID alias normalization and
+        // not-found handling as direct calls.
+        const nestedArgs = normalizeCompanyIdAlias(toolArgs);
+        const nested = await handler(nestedArgs);
+        const notFoundMsg = this.buildNotFoundMessage(toolName, nestedArgs, nested.result);
+        if (notFoundMsg) throw new Error(notFoundMsg);
+        return nested;
       }],
 
       // Intent-based router
       ['autotask_router', async (a) => {
         const rawIntent = a.intent || '';
-        const suggestion = this.routeIntent(rawIntent);
+        const suggestion = await this.routeIntent(rawIntent);
         if (this.writePolicy.blocks(suggestion.suggestedTool)) {
           return {
             result: { ...suggestion, available: false, unavailableReason: this.writePolicy.denyReason(suggestion.suggestedTool) },
@@ -1788,7 +2083,13 @@ export class AutotaskToolHandler {
   /**
    * Call a tool with the given arguments
    */
-  async callTool(name: string, args: Record<string, any>): Promise<McpToolResult> {
+  async callTool(name: string, rawArgs: Record<string, any>): Promise<McpToolResult> {
+    // WYREAI-372: schemas now advertise the single canonical `companyID`
+    // spelling, but callers on the old `companyId`/`CompanyID` casing must
+    // keep working during the transition. Normalize once, here, rather than
+    // at each of the ~20 individual read sites across this file — every
+    // handler below can keep reading whichever key it already used.
+    const args = normalizeCompanyIdAlias(rawArgs);
     this.logger.debug(`Calling tool: ${name}`, args);
 
     try {
@@ -1833,9 +2134,22 @@ export class AutotaskToolHandler {
         // MCP Apps: attach the normalized card payload the ui:// ticket card
         // renders from. Best-effort — a null card just means no UI surface.
         if (name === 'autotask_get_ticket_details') {
-          const card = await buildTicketCard(data, this.picklistCache, this.autotaskService, this.logger);
+          // WYREAI-527: the model only sees `content`, not structuredContent,
+          // so the text must carry the ticket itself (description, linked CI,
+          // dates, people, notes), whether or not a card could be built.
+          // Notes are fetched once here and shared with the card.
+          const recentNotes: RecentTicketNotes = typeof data.id === 'number'
+            ? await fetchRecentTicketNotes(data.id, this.autotaskService, this.logger)
+            : { notes: [] };
+          const card = await buildTicketCard(data, this.picklistCache, this.autotaskService, this.logger, recentNotes);
           if (card) data._card = card;
+          this.logger.debug(`Successfully executed tool: ${name}`);
+          return {
+            content: [{ type: 'text', text: formatTicketDetailsText(data, card, recentNotes) }],
+            structuredContent: { message, data },
+          };
         }
+        this.logger.debug(`Successfully executed tool: ${name}`);
         responseText = JSON.stringify({ message, data });
       } else {
         responseText = JSON.stringify({ message, data: result });
@@ -1864,6 +2178,126 @@ export class AutotaskToolHandler {
       });
     }
   }
+}
+
+/** Configuration item fields surfaced on a ticket's `configurationItem`. */
+const LINKED_CI_FIELDS = [
+  'referenceTitle',
+  'referenceNumber',
+  'serialNumber',
+  'configurationItemName',
+  'configurationItemType',
+  'productID',
+  'companyID',
+  'isActive',
+] as const;
+
+function formatContact(data: Record<string, any>): string {
+  const c = data.contact as Record<string, any> | undefined;
+  if (!c || !c.name) return `ID ${data.contactID}`;
+  const extras = [`ID ${data.contactID}`, c.emailAddress, c.phone].filter(Boolean).join(', ');
+  return `${c.name} (${extras})`;
+}
+
+/**
+ * Model-facing text for autotask_get_ticket_details (WYREAI-527).
+ *
+ * MCP clients hand the model `content`, not `structuredContent`, so this text
+ * has to carry the ticket: a readable header (title, status, priority, queue,
+ * company, assignee, dates, linked CI, description, resolution, recent notes)
+ * followed by the full ticket record as JSON so no fetched field — including
+ * UDFs when fullDetails is true — is hidden from the model. The `_card` UI
+ * payload is omitted from the JSON; its useful parts are in the header.
+ */
+export function formatTicketDetailsText(
+  data: Record<string, any>,
+  card: TicketCard | null,
+  recentNotes: RecentTicketNotes = { notes: card?.notes ?? [] },
+): string {
+  const notes = recentNotes.notes;
+  const lines: string[] = [];
+  const id = card?.id ?? data.id;
+  const ticketNumber = card?.ticketNumber ?? data.ticketNumber;
+  const title = card?.title ?? data.title;
+  lines.push(`Ticket ${ticketNumber ?? id ?? '(unknown)'}: ${title ?? '(no title)'}`);
+  if (id != null) lines.push(`Ticket ID: ${id}`);
+
+  // Without a card the picklist labels are unresolved, so show the raw IDs.
+  const join = (parts: Array<string | undefined>) => parts.filter(Boolean).join(' | ');
+  const label = (resolved: string | undefined, raw: unknown) =>
+    resolved ?? (raw != null ? `#${raw}` : undefined);
+  const status = label(card?.status, data.status);
+  const priority = label(card?.priority, data.priority);
+  const queue = label(card?.queue, data.queueID);
+  const statusLine = join([
+    status ? `Status: ${status}` : undefined,
+    priority ? `Priority: ${priority}` : undefined,
+    queue ? `Queue: ${queue}` : undefined,
+  ]);
+  if (statusLine) lines.push(statusLine);
+
+  const company = typeof data.company === 'string'
+    ? `${data.company}${data.companyID != null ? ` (ID ${data.companyID})` : ''}`
+    : data.companyID != null ? `ID ${data.companyID}` : undefined;
+  const peopleLine = join([
+    company ? `Company: ${company}` : undefined,
+    data.contactID != null ? `Contact: ${formatContact(data)}` : undefined,
+    typeof data.assignedTo === 'string'
+      ? `Assigned to: ${data.assignedTo}`
+      : data.assignedResourceID != null ? `Assigned resource ID: ${data.assignedResourceID}` : undefined,
+  ]);
+  if (peopleLine) lines.push(peopleLine);
+
+  const dateLine = join([
+    data.createDate ? `Created: ${data.createDate}` : undefined,
+    data.dueDateTime ? `Due: ${data.dueDateTime}` : undefined,
+    data.lastActivityDate ? `Last activity: ${data.lastActivityDate}` : undefined,
+    data.completedDate ? `Completed: ${data.completedDate}` : undefined,
+  ]);
+  if (dateLine) lines.push(dateLine);
+
+  if (data.configurationItemID != null) {
+    const ci = data.configurationItem as Record<string, any> | undefined;
+    const name = ci?.referenceTitle ?? ci?.configurationItemName;
+    const extras = join([
+      `ID ${data.configurationItemID}`,
+      ci?.referenceNumber ? `reference ${ci.referenceNumber}` : undefined,
+      ci?.serialNumber ? `serial ${ci.serialNumber}` : undefined,
+    ]);
+    lines.push(`Configuration item: ${name ? `${name} (${extras})` : extras}`);
+  } else {
+    lines.push('Configuration item: none linked');
+  }
+
+  lines.push('', 'Description:', data.description ? String(data.description) : '(no description)');
+  if (data.resolution) lines.push('', 'Resolution:', String(data.resolution));
+
+  const udfs = Array.isArray(data.userDefinedFields)
+    ? data.userDefinedFields.filter((u: any) => u && u.name && u.value !== undefined && u.value !== null && String(u.value).trim() !== '')
+    : [];
+  if (udfs.length > 0) {
+    lines.push('', `Custom fields (UDFs, ${udfs.length} with values):`);
+    for (const u of udfs) lines.push(`- ${u.name}: ${String(u.value)}`);
+  } else {
+    lines.push('', 'Custom fields (UDFs): none with values');
+  }
+
+  if (notes.length > 0) {
+    lines.push('', `Recent notes (${notes.length}, newest Autotask returned):`);
+    for (const note of notes) {
+      lines.push(`- ${note.title ? `${note.title}: ` : ''}${note.description}`);
+    }
+  } else if (recentNotes.unavailable) {
+    // A failed fetch is not "no notes": say so, with the vendor status.
+    const status = recentNotes.unavailable.status;
+    lines.push('', `Recent notes: unavailable (the Autotask notes lookup failed${status !== undefined ? ` with HTTP ${status}` : ''}; the ticket may still have notes)`);
+  } else {
+    lines.push('', 'Recent notes: none');
+  }
+
+  const { _card: _omit, ...record } = data;
+  lines.push('', 'Full ticket record (JSON):', JSON.stringify(record));
+  return lines.join('\n');
 }
 
 /**

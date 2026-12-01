@@ -8,6 +8,13 @@
 
 import { resolveAutotaskApiUrl, invalidateZoneUrlCache } from '../utils/config';
 import { Logger } from '../utils/logger';
+import { abortError as makeAbortError, isAbortError, withTimeout } from '../utils/abort';
+import {
+  impersonationOperation,
+  isImpersonationRejected,
+  markImpersonationRejected,
+  resolveResourceIdByEmail,
+} from './impersonation-resolver';
 
 export interface QueryFilter {
   op: string;
@@ -33,6 +40,71 @@ interface QueryResponse<T> {
 }
 
 const RAW_REQUEST_METHODS = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] as const;
+
+/**
+ * Autotask REST entity names the usage log may print verbatim. Anything not
+ * on this list (or the verb list below) is collapsed to `:x`, so free text,
+ * ids, ticket numbers, emails and names never reach the logs.
+ */
+const RAW_LOG_ENTITIES = new Set<string>([
+  'ActionTypes', 'AllocationCodes', 'Appointments', 'BillingCodes', 'BillingItems',
+  'ChangeRequestLinks', 'ChecklistLibraries', 'ClassificationIcons', 'Companies',
+  'CompanyAlerts', 'CompanyAttachments', 'CompanyLocations', 'CompanyNotes',
+  'CompanySiteConfigurations', 'CompanyTeams', 'CompanyToDos', 'ConfigurationItemCategories',
+  'ConfigurationItemNotes', 'ConfigurationItemTypes', 'ConfigurationItems', 'ContactGroups',
+  'Contacts', 'ContractBlocks', 'ContractCharges', 'ContractExclusionBillingCodes',
+  'ContractMilestones', 'ContractNotes', 'ContractRates', 'ContractServices', 'Contracts',
+  'Countries', 'Currencies', 'Departments', 'ExpenseItems', 'ExpenseReports', 'Holidays',
+  'HolidaySets', 'InternalLocations', 'InventoryItems', 'InventoryLocations', 'InvoiceTemplates',
+  'Invoices', 'Modules', 'Notes', 'NotificationHistory', 'Opportunities', 'OrganizationalLevel1s',
+  'OrganizationalLevel2s', 'OrganizationalLevelAssociations', 'PaymentTerms', 'Phases',
+  'PriceListProducts', 'PriceListServices', 'Products', 'ProjectCharges', 'ProjectNotes',
+  'Projects', 'PurchaseOrderItems', 'PurchaseOrders', 'QuoteItems', 'QuoteLocations', 'Quotes',
+  'ResourceRoles', 'ResourceServiceDeskRoles', 'Resources', 'Roles', 'SalesOrders',
+  'ServiceBundles', 'ServiceCallTaskResources', 'ServiceCallTasks', 'ServiceCallTicketResources',
+  'ServiceCallTickets', 'ServiceCalls', 'ServiceLevelAgreementResults', 'Services', 'Skills',
+  'Subscriptions', 'SurveyResults', 'TaskNotes', 'TaskSecondaryResources', 'Tasks', 'Taxes',
+  'TicketAdditionalConfigurationItems', 'TicketAdditionalContacts', 'TicketAttachments',
+  'TicketCategories', 'TicketChangeRequestApprovals', 'TicketChecklistItems', 'TicketCharges',
+  'TicketHistory', 'TicketNotes', 'TicketRmaCredits', 'TicketSecondaryResources', 'Tickets',
+  'TimeEntries', 'TimeOffRequests', 'UserDefinedFieldDefinitions', 'Version', 'WorkTypeModifiers',
+  'ZoneInformation',
+]);
+
+/** Fixed verb/metadata segments that follow an entity in the REST API. */
+const RAW_LOG_VERBS = new Set<string>([
+  'query', 'count', 'entityInformation', 'fields', 'userDefinedFields', 'picklist',
+]);
+
+/**
+ * Reduce a raw-request path to an allowlisted endpoint shape for usage
+ * logging, e.g. `/Tickets/123/Notes?x=1` -> `/Tickets/:x/Notes`. Only known
+ * entity names and fixed verbs are printed; every other segment becomes
+ * `:x`. Control characters and ';' are stripped first, and %-encoded paths
+ * are decoded (or collapsed entirely if decoding fails).
+ */
+export function rawRequestPathShape(path: string): string {
+  let p = String(path).split('?')[0].split('#')[0];
+  // eslint-disable-next-line no-control-regex
+  p = p.replace(/[\u0000-\u001f\u007f;]/g, '');
+  if (p.includes('%')) {
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      return '/:x';
+    }
+    // eslint-disable-next-line no-control-regex
+    p = p.replace(/[\u0000-\u001f\u007f;]/g, '');
+  }
+  const segs = p.split('/').filter((seg) => seg.length > 0);
+  if (segs.length === 0) return '/';
+  const out = segs.slice(0, 8).map((seg, i) => {
+    if (RAW_LOG_ENTITIES.has(seg)) return seg;
+    if (i > 0 && RAW_LOG_VERBS.has(seg)) return seg;
+    return ':x';
+  });
+  return '/' + out.join('/');
+}
 
 /**
  * Maximum value Autotask accepts for the per-page `MaxRecords` body param on
@@ -125,6 +197,261 @@ export function _resetRateLimitCooldowns(): void {
   rateLimitCooldowns.clear();
 }
 
+/**
+ * Default cap on requests in flight to Autotask for one tenant.
+ * Autotask allows about 3 concurrent threads per integration; a burst above
+ * that returns HTTP 429 ("thread threshold") even when the hourly quota is
+ * fine. Override with AUTOTASK_MAX_INFLIGHT.
+ */
+export const DEFAULT_MAX_INFLIGHT = 3;
+
+/** Idempotent thread-limit retries after the first rejected attempt. */
+export const THREAD_LIMIT_MAX_RETRIES = 3;
+
+/** First-retry ceiling. Later retries double it, up to THREAD_LIMIT_MAX_DELAY_MS. */
+export const THREAD_LIMIT_BASE_DELAY_MS = 200;
+
+const THREAD_LIMIT_MAX_DELAY_MS = 1_600;
+
+/**
+ * Per-tenant in-flight gate, keyed like the cooldown map (lowercased API
+ * username). Gateway mode builds a new client per request, so an
+ * instance-level cap would never see a parallel burst.
+ *
+ * The release function closes over its semaphore. Resetting the map orphans
+ * the old object instead of letting a late release decrement a newer one.
+ */
+interface TenantSemaphore {
+  inFlight: number;
+  waiters: Array<() => void>;
+}
+
+const tenantSemaphores = new Map<string, TenantSemaphore>();
+
+export function resolveMaxInflight(raw: string | undefined): number {
+  const parsed = Number.parseInt(raw ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_MAX_INFLIGHT;
+}
+
+function currentMaxInflight(): number {
+  const raw = typeof process !== 'undefined' ? process.env.AUTOTASK_MAX_INFLIGHT : undefined;
+  return resolveMaxInflight(raw);
+}
+
+function semaphoreFor(key: string): TenantSemaphore {
+  let sem = tenantSemaphores.get(key);
+  if (!sem) {
+    sem = { inFlight: 0, waiters: [] };
+    tenantSemaphores.set(key, sem);
+  }
+  return sem;
+}
+
+function abortError(method: string, path: string): Error {
+  return makeAbortError(`Autotask ${method} ${path} aborted`);
+}
+
+// Re-exported so existing importers keep working.
+export { isAbortError };
+
+async function acquireTenantSlot(key: string, signal?: AbortSignal, onAbort?: () => Error): Promise<() => void> {
+  // Already cancelled (e.g. aborted while suspended on impersonation lookup):
+  // never take or queue a slot.
+  if (signal?.aborted) throw onAbort ? onAbort() : new Error('aborted');
+  const sem = semaphoreFor(key);
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    const next = sem.waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    sem.inFlight = Math.max(0, sem.inFlight - 1);
+  };
+
+  if (sem.inFlight < currentMaxInflight()) {
+    sem.inFlight += 1;
+    return release;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    if (!signal) {
+      sem.waiters.push(resolve);
+      return;
+    }
+    const abort = (): void => {
+      // Already resumed means the slot was handed to us; the caller releases.
+      const idx = sem.waiters.indexOf(resume);
+      if (idx === -1) return;
+      sem.waiters.splice(idx, 1);
+      reject(onAbort ? onAbort() : new Error('aborted'));
+    };
+    const resume = (): void => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    };
+    sem.waiters.push(resume);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  return release;
+}
+
+/** Drop queued state. Intended for tests only. */
+export function _resetTenantSemaphores(): void {
+  tenantSemaphores.clear();
+}
+
+type SleepFn = (ms: number) => Promise<void>;
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+let sleepImpl: SleepFn = defaultSleep;
+
+/** Test-only override for the thread-limit backoff wait. */
+export function _setAutotaskSleepForTests(fn: SleepFn | null): void {
+  sleepImpl = fn ?? defaultSleep;
+}
+
+/**
+ * Equal jitter: the wait grows exponentially, and half of each ceiling is
+ * random so a burst of retries does not land on the same millisecond.
+ * `retryIndex` 0 is the first retry.
+ */
+export function threadLimitDelayMs(retryIndex: number): number {
+  const ceiling = Math.min(
+    THREAD_LIMIT_MAX_DELAY_MS,
+    THREAD_LIMIT_BASE_DELAY_MS * 2 ** retryIndex,
+  );
+  const jitter = Math.random() * (ceiling / 2);
+  return Math.round(ceiling / 2 + jitter);
+}
+
+function errorDetail(text: string): string {
+  let detail = text.slice(0, 1000);
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed?.errors && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      detail = parsed.errors.join('; ');
+    }
+  } catch {
+    /* fall through with raw text */
+  }
+  return detail;
+}
+
+/**
+ * Thread-limit 429s say "thread threshold" (or split it, as in "threshold of
+ * N concurrent threads"). Hourly 429s say "API threshold" and do not mention
+ * threads — that word is the discriminator. Matching "threshold" alone would
+ * arm the 60s cooldown on a concurrency rejection.
+ */
+export function isThreadLimitMessage(detail: string): boolean {
+  return /thread/i.test(detail) && /threshold/i.test(detail);
+}
+
+/**
+ * POST /{Entity}/query and POST .../query/next are reads. Child collections
+ * use the same suffix. Pagination passes an absolute nextPageUrl.
+ */
+export function isAutotaskQueryRead(method: string, path: string): boolean {
+  if (method.toUpperCase() !== 'POST') return false;
+  let pathname: string;
+  if (path.startsWith('http://') || path.startsWith('https://')) {
+    try {
+      pathname = new URL(path).pathname;
+    } catch {
+      return false;
+    }
+  } else {
+    pathname = path.split('?')[0] ?? path;
+  }
+  return /\/query(?:\/next)?$/i.test(pathname);
+}
+
+/**
+ * Create/update POST/PATCH/PUT are not idempotent. GET and DELETE are.
+ * A query POST is a read even though the verb is POST.
+ *
+ * A thread-limit 429 is rejected before Autotask processes the request, so
+ * the body was not applied and a retry would not double-create or
+ * double-update. That is the only 429 for which a write retry is safe.
+ * Writes are still not retried here — only idempotent calls are — so a
+ * mis-read hourly 429 cannot duplicate a mutation. Callers re-issue writes.
+ */
+interface Impersonation {
+  resourceId: number;
+  /** 'explicit' = configured/header ID (strict); 'email' = acting-user lookup (best-effort). */
+  source: 'explicit' | 'email';
+}
+
+/**
+ * Autotask doesn't document a distinct error for "impersonation not allowed",
+ * so classify conservatively:
+ * - 'retry': 4xx (except 429) that is a 403 or mentions impersonation. The
+ *   request was rejected, so re-sending it as the API user can't double-write.
+ * - 'suppress': a 500 whose structured `{"errors":[...]}` body mentions
+ *   impersonation. Autotask doesn't guarantee a 500 wasn't applied, so it is
+ *   never retried; the caller only stops impersonating for that operation.
+ * - false: anything else, including 502/503/504 and unstructured 500s.
+ */
+export function classifyImpersonationRejection(status: number, body: string): 'retry' | 'suppress' | false {
+  if (status === 429 || status < 400) return false;
+  if (status < 500) return status === 403 || /imperson/i.test(body.slice(0, 4000)) ? 'retry' : false;
+  if (status !== 500) return false;
+  try {
+    const parsed = JSON.parse(body) as { errors?: unknown };
+    if (!Array.isArray(parsed.errors)) return false;
+    const errors = parsed.errors.filter((e): e is string => typeof e === 'string');
+    // Autotask answers an impersonated write the resource may not make with a
+    // structured 500 "The logged in Resource does not have the adequate
+    // permissions to create this entity type." That is a permission check, so
+    // nothing was written and re-sending as the API user is safe.
+    if (errors.some((e) => /does not have the adequate permissions/i.test(e))) return 'retry';
+    return errors.some((e) => /imperson/i.test(e)) ? 'suppress' : false;
+  } catch {
+    return false;
+  }
+}
+
+export function isIdempotentAutotaskRequest(method: string, path: string): boolean {
+  const verb = method.toUpperCase();
+  if (verb === 'GET' || verb === 'HEAD' || verb === 'DELETE') return true;
+  return isAutotaskQueryRead(verb, path);
+}
+
+function threadLimitError(detail: string, retriesUsed: number): AutotaskRateLimitError {
+  const retryNote =
+    retriesUsed > 0
+      ? `Retried ${retriesUsed} time(s) with backoff.`
+      : 'Create/update calls are not retried automatically.';
+  return new AutotaskRateLimitError(
+    `Autotask concurrent thread threshold exceeded (HTTP 429). This call was rejected before Autotask processed it, so it was NOT applied. ${retryNote} ` +
+      `Do not fan out parallel calls; in-flight requests are already capped per tenant. Detail: ${detail}`,
+    1,
+  );
+}
+
+function assertNotCoolingDown(cooldownKey: string): void {
+  const cooldownUntil = rateLimitCooldowns.get(cooldownKey);
+  if (cooldownUntil === undefined) return;
+  const remainingSeconds = Math.ceil((cooldownUntil - Date.now()) / 1000);
+  if (remainingSeconds > 0) {
+    throw new AutotaskRateLimitError(
+      `Autotask API threshold exceeded (HTTP 429) — this tenant is in a ${remainingSeconds}s cooldown and this call was NOT sent upstream. ` +
+        `Do NOT retry until the cooldown passes; retries cannot succeed and querying again immediately only delays recovery. ` +
+        `Wait ${remainingSeconds}s, or ask the user to narrow the workload (smaller date ranges, specific IDs).`,
+      remainingSeconds,
+    );
+  }
+  rateLimitCooldowns.delete(cooldownKey);
+}
+
 function assertSafeRelativePath(path: string): void {
   if (typeof path !== 'string' || path.length === 0) {
     throw new Error('Autotask rawRequest: path must be a non-empty string');
@@ -158,18 +485,47 @@ export class AutotaskHttpClient {
     private readonly integrationCode: string,
     private readonly apiUrl: string | undefined,
     private readonly logger: Logger,
-    private readonly impersonationResourceId?: number
+    private readonly impersonationResourceId?: number,
+    /**
+     * Verified email of the acting Conduit user (gateway mode, S2S-trusted).
+     * When set and no explicit impersonationResourceId is configured, writes
+     * impersonate the active Autotask resource with that exact email, if
+     * exactly one exists. Reads never impersonate on this path.
+     */
+    private readonly actingUserEmail?: string
   ) {}
 
-  private async baseUrl(): Promise<string> {
+  /**
+   * Which resource (if any) this request should impersonate.
+   *
+   * An explicit ID applies to every call (existing contract). An email-derived
+   * ID applies only to writes: impersonation also narrows what queries can see
+   * to the impersonated person's rights, and the goal here is attribution of
+   * notes, time entries and other writes, not changing what reads return.
+   */
+  private async impersonationFor(method: string, path: string): Promise<Impersonation | undefined> {
+    if (this.impersonationResourceId !== undefined) {
+      return { resourceId: this.impersonationResourceId, source: 'explicit' };
+    }
+    if (!this.actingUserEmail) return undefined;
+    const verb = method.toUpperCase();
+    if (verb === 'GET' || verb === 'HEAD' || isAutotaskQueryRead(verb, path)) return undefined;
+    if (isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(verb, path))) {
+      return undefined;
+    }
+    const resourceId = await resolveResourceIdByEmail(this, this.username, this.actingUserEmail, this.logger);
+    return resourceId === undefined ? undefined : { resourceId, source: 'email' };
+  }
+
+  private async baseUrl(signal?: AbortSignal): Promise<string> {
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
-    const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger);
+    const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger, fetch, { signal });
     // Normalize: strip trailing slashes and append /v1.0 root.
     this.resolvedBaseUrl = `${url.replace(/\/+$/, '')}/v1.0`;
     return this.resolvedBaseUrl;
   }
 
-  private headers(): Record<string, string> {
+  private headers(impersonation?: Impersonation): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
@@ -183,8 +539,8 @@ export class AutotaskHttpClient {
     // body is silently ignored. The impersonated resource must itself have
     // permission for the action, so an impersonated call is the intersection
     // of the API user's rights and the impersonated user's.
-    if (this.impersonationResourceId !== undefined) {
-      headers.ImpersonationResourceId = String(this.impersonationResourceId);
+    if (impersonation !== undefined) {
+      headers.ImpersonationResourceId = String(impersonation.resourceId);
     }
     return headers;
   }
@@ -193,27 +549,50 @@ export class AutotaskHttpClient {
    * Shared low-level request wrapper. `path` is either a leading-slash path
    * (resolved against the zone base URL) or an absolute URL (used by
    * pageDetails.nextPageUrl pagination).
+   *
+   * In-flight calls are capped per tenant (`AUTOTASK_MAX_INFLIGHT`, default
+   * 3). The slot is held across a thread-limit retry so the retry itself
+   * does not add another in-flight call. Zone and thread-limit retries go
+   * through `send()` and do not acquire a second slot — re-entering
+   * `request()` here would deadlock when every slot is already taken.
    */
-  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false): Promise<T> {
-    // Cooldown gate: while this tenant is inside a known 429 window, fail
-    // fast locally instead of sending more requests upstream. See
-    // rateLimitCooldowns.
+  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false, signal?: AbortSignal): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
-    const cooldownUntil = rateLimitCooldowns.get(cooldownKey);
-    if (cooldownUntil !== undefined) {
-      const remainingSeconds = Math.ceil((cooldownUntil - Date.now()) / 1000);
-      if (remainingSeconds > 0) {
-        throw new AutotaskRateLimitError(
-          `Autotask API threshold exceeded (HTTP 429) — this tenant is in a ${remainingSeconds}s cooldown and this call was NOT sent upstream. ` +
-          `Do NOT retry until the cooldown passes; retries cannot succeed and querying again immediately only delays recovery. ` +
-          `Wait ${remainingSeconds}s, or ask the user to narrow the workload (smaller date ranges, specific IDs).`,
-          remainingSeconds,
-        );
+    if (signal?.aborted) throw abortError(method, path);
+    // Fail before taking a slot when this tenant is already in an hourly
+    // cooldown, so a retry storm does not queue behind the in-flight cap.
+    assertNotCoolingDown(cooldownKey);
+    // Resolved before taking a slot: an email lookup is itself a request and
+    // must not wait behind the slot this call would be holding.
+    let impersonation = await this.impersonationFor(method, path);
+    const release = await acquireTenantSlot(cooldownKey, signal, () => abortError(method, path));
+    try {
+      // A sibling call may have armed the cooldown while we waited.
+      assertNotCoolingDown(cooldownKey);
+      // A sibling write may have rejected email-derived impersonation while
+      // this call waited for a slot. Explicit IDs remain strict.
+      if (
+        impersonation?.source === 'email' && this.actingUserEmail &&
+        isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path))
+      ) {
+        impersonation = undefined;
       }
-      rateLimitCooldowns.delete(cooldownKey);
+      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal });
+    } finally {
+      release();
     }
+  }
 
-    const url = path.startsWith('http') ? path : `${await this.baseUrl()}${path.startsWith('/') ? '' : '/'}${path}`;
+  private async send<T>(
+    method: string,
+    path: string,
+    body: any,
+    opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
+  ): Promise<T> {
+    const cooldownKey = this.username.toLowerCase();
+    const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
+    // An abort during zone resolution must not start the request.
+    if (opts.signal?.aborted) throw abortError(method, path);
 
     this.logger.debug(`Autotask HTTP ${method} ${url}`);
 
@@ -221,14 +600,17 @@ export class AutotaskHttpClient {
     try {
       const init: RequestInit = {
         method,
-        headers: this.headers(),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        headers: this.headers(opts.impersonation),
+        signal: opts.signal
+          ? withTimeout(opts.signal, REQUEST_TIMEOUT_MS)
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       };
       if (body !== undefined) {
         init.body = JSON.stringify(body);
       }
       response = await fetch(url, init);
     } catch (err) {
+      if (opts.signal?.aborted) throw abortError(method, path);
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`Autotask ${method} ${url} network error: ${msg}`, { cause: err });
     }
@@ -238,6 +620,9 @@ export class AutotaskHttpClient {
     }
 
     const text = await response.text().catch(() => '');
+    // An abort while reading the body leaves text '' — don't let that pass as
+    // an empty success (it would cache empty field info).
+    if (opts.signal?.aborted) throw abortError(method, path);
 
     if (!response.ok) {
       // A 401 against a relative (zone-resolved) path — as opposed to an
@@ -246,24 +631,53 @@ export class AutotaskHttpClient {
       // stale (e.g. a data-center migration moved this tenant to a new
       // zone after we cached the old one). Drop the cache and retry once
       // against a freshly-resolved zone before giving up.
-      if (response.status === 401 && !isZoneRetry && !path.startsWith('http')) {
+      if (response.status === 401 && !opts.isZoneRetry && !path.startsWith('http')) {
         this.logger.debug(
           `Autotask ${method} ${path} returned 401 — invalidating cached zone for ${this.username} and retrying once`
         );
         this.resolvedBaseUrl = null;
         invalidateZoneUrlCache(this.username);
-        return this.request<T>(method, path, body, true);
+        return this.send<T>(method, path, body, { ...opts, isZoneRetry: true });
       }
-      let detail = text.slice(0, 1000);
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed?.errors && Array.isArray(parsed.errors) && parsed.errors.length > 0) {
-          detail = parsed.errors.join('; ');
-        }
-      } catch {
-        /* fall through with raw text */
-      }
+      const detail = errorDetail(text);
       if (response.status === 429) {
+        // Two different Autotask 429s share this status code.
+        //
+        // Thread / concurrency limit ("thread threshold"): Autotask rejected
+        // the call before processing it, so the body was not applied. A retry
+        // cannot double-apply a write — that is the only 429 for which a
+        // write retry is safe. We still only retry idempotent calls (GET,
+        // DELETE, and POST /{Entity}/query, which is a read). Create/update
+        // POST/PATCH/PUT are not retried; the caller re-issues the mutation.
+        // This branch must not arm the 60s hourly cooldown. Doing so turns a
+        // millisecond concurrency rejection into a tenant-wide outage.
+        //
+        // Hourly request limit: keep the cooldown. Retrying into a tenant
+        // that is over its hourly budget can extend the window.
+        const threadLimited =
+          isThreadLimitMessage(detail) || isThreadLimitMessage(text.slice(0, 2000));
+        if (threadLimited) {
+          if (
+            isIdempotentAutotaskRequest(method, path) &&
+            opts.threadRetries < THREAD_LIMIT_MAX_RETRIES
+          ) {
+            const delay = threadLimitDelayMs(opts.threadRetries);
+            this.logger.debug(
+              `Autotask ${method} ${path} hit the concurrent thread threshold — ` +
+                `retry ${opts.threadRetries + 1}/${THREAD_LIMIT_MAX_RETRIES} in ${delay}ms (no tenant cooldown)`
+            );
+            if (opts.signal?.aborted) throw abortError(method, path);
+            await sleepImpl(delay);
+            if (opts.signal?.aborted) throw abortError(method, path);
+            return this.send<T>(method, path, body, {
+              ...opts,
+              threadRetries: opts.threadRetries + 1,
+              signal: opts.signal,
+            });
+          }
+          throw threadLimitError(detail, opts.threadRetries);
+        }
+
         const retryAfter = parseRetryAfter(response.headers.get('retry-after'));
         // Arm the per-tenant cooldown gate so any further calls (including
         // LLM retry-spam and mapping-cache lookups) fail fast locally until
@@ -294,9 +708,43 @@ export class AutotaskHttpClient {
       // Autotask doesn't document a distinct status/body for "impersonation
       // not permitted" specifically, so this can't reliably tell that case
       // apart from any other failure on the same request.
+      // Exception: impersonation derived from the acting user's email is
+      // best-effort by design. Conduit sends that email for every user, and
+      // many tenants never enable impersonation in their security levels, so
+      // a rejection there must not keep failing writes.
+      //   - 'retry': a 4xx rejection. The request was not applied, so it is
+      //     re-sent once as the API user (today's behaviour).
+      //   - 'suppress': a structured 500 that mentions impersonation. Autotask
+      //     doesn't guarantee a 500 wasn't applied, so this call is NOT
+      //     retried (no duplicate-write risk); it fails with a hint, and the
+      //     operation is suppressed so the user's next attempt runs as the
+      //     API user.
+      // Either way only this tenant+user+operation is suppressed.
+      if (opts.impersonation?.source === 'email' && this.actingUserEmail) {
+        const verdict = classifyImpersonationRejection(response.status, text);
+        if (verdict) {
+          markImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path));
+          if (verdict === 'retry') {
+            this.logger.debug(
+              `Autotask ${method} ${path} rejected acting-user impersonation (HTTP ${response.status}); retrying as the API user`
+            );
+            return this.send<T>(method, path, body, { ...opts, impersonation: undefined });
+          }
+          this.logger.debug(
+            `Autotask ${method} ${path} rejected acting-user impersonation (HTTP ${response.status}); not retrying a 500, suppressed for next attempt`
+          );
+          const err = new Error(
+            `Autotask ${method} ${path} failed: HTTP ${response.status}: ${errorDetail(text)} ` +
+              `(Autotask refused to record this as the acting user. Impersonation is now switched off for this action, ` +
+              `so trying again will record it as the API user. Check first that it wasn't saved.)`
+          );
+          (err as Error & { status?: number }).status = response.status;
+          throw err;
+        }
+      }
       const impersonationHint =
-        this.impersonationResourceId !== undefined
-          ? ` (impersonating resource ${this.impersonationResourceId} - if this is a permissions error, verify that resource's Autotask security level has "Allow impersonation of resources with this security level" enabled, and that its security level permits this specific action)`
+        opts.impersonation !== undefined
+          ? ` (impersonating resource ${opts.impersonation.resourceId} - if this is a permissions error, verify that resource's Autotask security level has "Allow impersonation of resources with this security level" enabled, and that its security level permits this specific action)`
           : '';
       const httpError = new Error(
         `Autotask ${method} ${path} failed: HTTP ${response.status}: ${detail}${impersonationHint}`
@@ -333,6 +781,9 @@ export class AutotaskHttpClient {
       throw new Error(`Autotask rawRequest: method must be one of ${RAW_REQUEST_METHODS.join(', ')}`);
     }
     assertSafeRelativePath(path);
+    // Usage signal only: method + endpoint shape. IDs, query strings and
+    // bodies are dropped so no customer data reaches the logs.
+    this.logger.info(`Autotask raw request ${upperMethod} ${rawRequestPathShape(path)}`);
 
     let finalPath = path;
     if (queryParams && Object.keys(queryParams).length > 0) {
@@ -352,7 +803,11 @@ export class AutotaskHttpClient {
       throw new Error('Autotask rawRequest: refusing to send to non-zone host');
     }
 
-    return this.request<T>(upperMethod, absoluteUrl, body);
+    // Pass the relative path. An absolute URL makes request() skip the
+    // stale-zone 401 retry (`!path.startsWith('http')`), so a cached zone
+    // that started returning 401 would stick for the rest of the process.
+    // The host check above already ran against the resolved zone.
+    return this.request<T>(upperMethod, finalPath, body);
   }
 
   /**
@@ -448,16 +903,29 @@ export class AutotaskHttpClient {
    * When that happens we fall back to `PUT /{Entity}/{id}`, which Autotask
    * supports universally across zones. The fallback is gated strictly on a 404
    * status so genuine validation errors (400/422) still surface to the caller.
+   *
+   * PUT sets every writable field missing from the body to null, so the
+   * fallback turns a partial update into one that clears the rest of the
+   * record. Callers that only ever send partial updates pass
+   * `{ putFallback: false }` to get the PATCH 404 instead.
+   *
+   * `id` is always the one passed in: an `id` inside `body` is overridden
+   * rather than allowed to redirect the update to another record.
    */
-  async update(entity: string, id: number, body: Record<string, any>): Promise<void> {
+  async update(
+    entity: string,
+    id: number,
+    body: Record<string, any>,
+    { putFallback = true }: { putFallback?: boolean } = {}
+  ): Promise<void> {
     try {
-      await this.request<void>('PATCH', `/${entity}`, { id, ...body });
+      await this.request<void>('PATCH', `/${entity}`, { ...body, id });
     } catch (err) {
-      if ((err as { status?: number })?.status === 404) {
+      if (putFallback && (err as { status?: number })?.status === 404) {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, body);
+        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id });
         return;
       }
       throw err;
@@ -474,10 +942,13 @@ export class AutotaskHttpClient {
   /**
    * GET /{Entity}/entityInformation/fields — returns the raw { fields: [...] } shape.
    */
-  async fieldInfo(entity: string): Promise<{ fields: any[] }> {
+  async fieldInfo(entity: string, opts?: { signal?: AbortSignal }): Promise<{ fields: any[] }> {
     const res = await this.request<{ fields?: any[]; items?: any[] }>(
       'GET',
-      `/${entity}/entityInformation/fields`
+      `/${entity}/entityInformation/fields`,
+      undefined,
+      false,
+      opts?.signal
     );
     return { fields: res?.fields || res?.items || [] };
   }

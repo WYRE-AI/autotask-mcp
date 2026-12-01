@@ -2,8 +2,15 @@
 // Handles loading configuration from environment variables and MCP client arguments
 // Supports gateway mode where credentials come via HTTP headers
 
+import {
+  ACTING_USER_EMAIL_HEADER,
+  IMPERSONATE_ACTING_USER_HEADER,
+  parseActingUserEmail,
+  parseImpersonateActingUser,
+} from '../services/impersonation-resolver.js';
 import { McpServerConfig } from '../types/mcp.js';
 import { LogLevel } from './logger.js';
+import { abortError } from './abort.js';
 // `resolveJsonModule` is enabled in tsconfig. We read package.json so the
 // runtime can report its actual built version in the MCP initialize handshake
 // and the /health endpoint. The Dockerfile patches this file's `version` field
@@ -31,6 +38,8 @@ export interface EnvironmentConfig {
     secret?: string;
     integrationCode?: string;
     apiUrl?: string;
+    /** Default Autotask resource to impersonate (AUTOTASK_IMPERSONATION_RESOURCE_ID). */
+    impersonationResourceId?: number;
   };
   server: {
     name: string;
@@ -70,6 +79,17 @@ export interface GatewayCredentials {
    * account. Undefined when absent or not a positive integer.
    */
   impersonationResourceId: number | undefined;
+  /**
+   * Acting Conduit user's verified email, from X-Conduit-Acting-User-Email.
+   * Only trusted on S2S-verified requests; the server drops it otherwise.
+   */
+  actingUserEmail?: string | undefined;
+  /**
+   * Per-connection opt-in to acting-user impersonation, from
+   * X-Autotask-Impersonate-Acting-User ("on"/"true"/"1"). Only trusted on
+   * S2S-verified requests; the server ignores it otherwise.
+   */
+  impersonateActingUser?: boolean;
 }
 
 /**
@@ -91,6 +111,10 @@ export function parseImpersonationResourceId(
   return parsed;
 }
 
+// Env-var parse warnings go to stderr (console.error), never stdout, which is
+// the MCP channel in stdio mode.
+const stderrWarn = { warn: (msg: string) => console.error(`[WARN] ${msg}`) };
+
 /**
  * Extract credentials from gateway-injected environment variables
  * The gateway proxies headers as environment variables:
@@ -105,7 +129,8 @@ export function getCredentialsFromGateway(): GatewayCredentials {
     integrationCode: process.env.X_INTEGRATION_CODE || process.env.AUTOTASK_INTEGRATION_CODE,
     apiUrl: process.env.X_API_URL || process.env.AUTOTASK_API_URL,
     impersonationResourceId: parseImpersonationResourceId(
-      process.env.X_IMPERSONATION_RESOURCE_ID || process.env.AUTOTASK_IMPERSONATION_RESOURCE_ID
+      process.env.X_IMPERSONATION_RESOURCE_ID || process.env.AUTOTASK_IMPERSONATION_RESOURCE_ID,
+      stderrWarn
     ),
   };
 }
@@ -114,7 +139,10 @@ export function getCredentialsFromGateway(): GatewayCredentials {
  * Parse credentials from HTTP request headers (for per-request credential handling)
  * Header names follow HTTP convention (lowercase with hyphens)
  */
-export function parseCredentialsFromHeaders(headers: Record<string, string | string[] | undefined>): GatewayCredentials {
+export function parseCredentialsFromHeaders(
+  headers: Record<string, string | string[] | undefined>,
+  logger?: { warn: (msg: string) => void }
+): GatewayCredentials {
   const getHeader = (name: string): string | undefined => {
     const value = headers[name] || headers[name.toLowerCase()];
     return Array.isArray(value) ? value[0] : value;
@@ -125,7 +153,10 @@ export function parseCredentialsFromHeaders(headers: Record<string, string | str
     secret: getHeader('x-api-secret'),
     integrationCode: getHeader('x-integration-code'),
     apiUrl: getHeader('x-api-url'),
-    impersonationResourceId: parseImpersonationResourceId(getHeader('x-impersonation-resource-id')),
+    impersonationResourceId: parseImpersonationResourceId(getHeader('x-impersonation-resource-id'), logger),
+    actingUserEmail: parseActingUserEmail(getHeader(ACTING_USER_EMAIL_HEADER), logger),
+    // Set only when opted in, so callers comparing parsed credentials see no new key by default.
+    ...(parseImpersonateActingUser(getHeader(IMPERSONATE_ACTING_USER_HEADER)) ? { impersonateActingUser: true } : {}),
   };
 }
 
@@ -146,7 +177,7 @@ export function loadEnvironmentConfig(): EnvironmentConfig {
         secret: process.env.AUTOTASK_SECRET,
         integrationCode: process.env.AUTOTASK_INTEGRATION_CODE,
         apiUrl: process.env.AUTOTASK_API_URL,
-        impersonationResourceId: parseImpersonationResourceId(process.env.AUTOTASK_IMPERSONATION_RESOURCE_ID),
+        impersonationResourceId: parseImpersonationResourceId(process.env.AUTOTASK_IMPERSONATION_RESOURCE_ID, stderrWarn),
       };
 
   // Filter out undefined values to satisfy exactOptionalPropertyTypes
@@ -206,6 +237,19 @@ export function mergeWithMcpConfig(envConfig: EnvironmentConfig, mcpArgs?: Recor
     }
   };
 
+  // Carry the env-configured impersonation resource through. Dropping it here
+  // made AUTOTASK_IMPERSONATION_RESOURCE_ID a silent no-op in env mode (#364):
+  // writes ran as the API user with no ImpersonationResourceId header.
+  const impersonationResourceId =
+    parseImpersonationResourceId(
+      mcpArgs?.autotask?.impersonationResourceId !== undefined
+        ? String(mcpArgs.autotask.impersonationResourceId)
+        : undefined
+    ) ?? envConfig.autotask.impersonationResourceId;
+  if (impersonationResourceId !== undefined) {
+    serverConfig.autotask.impersonationResourceId = impersonationResourceId;
+  }
+
   return serverConfig;
 }
 
@@ -259,13 +303,22 @@ const ZONE_DOCS_URL =
  *
  * Intentionally uses native `fetch` (not the autotask-node SDK) because
  * this is a pre-auth bootstrap: the SDK needs a URL to construct itself.
+ *
+ * `opts.signal` (optional) cancels this caller's zone fetch: an aborted signal
+ * throws an AbortError before any network call, and an abort mid-lookup throws
+ * an AbortError without logging an error or writing the cache. Explicit URLs
+ * and cache hits return immediately regardless of the signal. There is
+ * deliberately no shared in-flight promise: every uncached caller does its own
+ * fetch, so one caller's signal can never cancel another caller's lookup.
  */
 export async function resolveAutotaskApiUrl(
   username: string | undefined,
   explicitApiUrl: string | undefined,
   logger: ZoneResolverLogger,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  opts?: { signal?: AbortSignal | undefined }
 ): Promise<string> {
+  const signal = opts?.signal;
   if (explicitApiUrl) {
     return explicitApiUrl;
   }
@@ -283,14 +336,18 @@ export async function resolveAutotaskApiUrl(
     return cached;
   }
 
+  if (signal?.aborted) throw abortError('Autotask zone lookup aborted');
+
   const lookupUrl = `${ZONE_INFO_URL}?user=${encodeURIComponent(username)}`;
   let response: Response;
   try {
     response = await fetchImpl(lookupUrl, {
       method: 'GET',
-      headers: { Accept: 'application/json' }
+      headers: { Accept: 'application/json' },
+      ...(signal ? { signal } : {})
     });
   } catch (err) {
+    if (signal?.aborted) throw abortError('Autotask zone lookup aborted');
     const message = err instanceof Error ? err.message : String(err);
     logger.error(
       `Failed to contact Autotask zone info endpoint: ${message}. ` +
@@ -318,6 +375,7 @@ export async function resolveAutotaskApiUrl(
   try {
     body = await response.json();
   } catch (err) {
+    if (signal?.aborted) throw abortError('Autotask zone lookup aborted');
     logger.error(
       `Autotask zone info response was not valid JSON. ` +
         `Set AUTOTASK_API_URL manually — see ${ZONE_DOCS_URL}`
@@ -328,6 +386,8 @@ export async function resolveAutotaskApiUrl(
       { cause: err }
     );
   }
+
+  if (signal?.aborted) throw abortError('Autotask zone lookup aborted');
 
   const url: unknown = body?.url;
   if (typeof url !== 'string' || url.length === 0) {
@@ -374,12 +434,16 @@ When AUTH_MODE=gateway, credentials are injected by the MCP Gateway:
   MCP_SERVER_VERSION       - Override the reported server version. Defaults to the version baked into the image's package.json at build time. Useful for stamping a custom build identifier.
   MCP_TRANSPORT            - Transport type: stdio, http (default: stdio)
   MCP_HTTP_PORT            - HTTP port when using http transport (default: 8080)
-  MCP_HTTP_HOST            - HTTP host when using http transport (default: 0.0.0.0)
+  MCP_HTTP_HOST            - HTTP bind address when CONDUIT_S2S_SECRET is set (default: 0.0.0.0). Without a usable secret the listener is 127.0.0.1.
+  CONDUIT_S2S_SECRET       - Required to start HTTP. Signs X-Gateway-S2S (HMAC-SHA256 of "t=<unix seconds>"). Empty and known placeholders are rejected.
+  MCP_ALLOW_INSECURE_DEV   - Set to exactly 1 to start HTTP without a usable CONDUIT_S2S_SECRET. Local only; forces 127.0.0.1 and does not check X-Gateway-S2S.
   LOG_LEVEL                - Logging level: error, warn, info, debug (default: info)
   LOG_FORMAT               - Log format: simple, json (default: simple)
   AUTOTASK_ENHANCE_CONCURRENCY - Max concurrent Autotask API calls used to resolve company/resource names on search results (default: 3). Kept low to stay under Autotask's concurrent-thread limit.
   AUTOTASK_READ_ONLY       - Set to true/1 to run in read-only mode: every create/update/delete tool is hidden from tools/list and refused at dispatch, and autotask_raw_request is limited to GET (default: off)
   AUTOTASK_WRITE_ALLOWLIST - Comma-separated tool names to keep enabled in read-only mode (e.g. autotask_update_ticket,autotask_create_ticket_note)
+
+  AUTOTASK_MAX_INFLIGHT    - Max Autotask REST calls in flight per tenant (default: 3). Further calls queue in the HTTP client instead of tripping the concurrent-thread limit.
 
 Example (Local Mode):
   AUTOTASK_USERNAME=api-user@example.com

@@ -5,6 +5,7 @@ export interface AutotaskCompany {
   id?: number;
   companyName?: string;
   companyType?: number;
+  classification?: number;
   phone?: string;
   address1?: string;
   address2?: string;
@@ -383,6 +384,35 @@ export interface AutotaskTicketAttachmentCreateRequest {
   publish?: number; // 1 = All Autotask Users, 2 = Internal Users Only
 }
 
+/**
+ * Attachment on a ticket note (child of TicketNotes). File bytes are
+ * populated by GET /TicketNotes/{id}/Attachments/{id} (#315). The top-level
+ * TicketNoteAttachments entity can also carry `data`, but `ticketNoteID` is
+ * optional there — scope it with `ticketNoteID` or `parentID` before using
+ * those bytes. Field names verified against
+ * /TicketNoteAttachments/entityInformation/fields — this entity does NOT
+ * share field names with AutotaskTicketAttachment above (title/fullPath/
+ * attachDate here, not fileName/createDate).
+ */
+export interface AutotaskTicketNoteAttachment {
+  id?: number;
+  ticketID?: number;
+  ticketNoteID?: number;
+  /** Owning entity id. For a note attachment this is the ticket note id. */
+  parentID?: number;
+  title?: string;
+  fullPath?: string;
+  fileSize?: number;
+  contentType?: string;
+  data?: string; // Base64 encoded file data
+  attachDate?: string;
+  attachedByResourceID?: number;
+  attachedByContactID?: number;
+  attachmentType?: string;
+  publish?: number;
+  [key: string]: any;
+}
+
 export interface AutotaskExpenseReport {
   id?: number;
   name?: string;
@@ -443,6 +473,7 @@ export interface AutotaskProduct {
   unitCost?: number;
   isActive?: boolean;
   isSerialized?: boolean;
+  periodType?: number;
   [key: string]: any;
 }
 
@@ -490,6 +521,7 @@ export interface AutotaskQuoteItem {
   expenseID?: number;
   shippingID?: number;
   quoteItemType?: number;
+  periodType?: number;
   sortOrderID?: number;
   totalEffectiveTax?: number;
   averageDiscount?: number;
@@ -652,6 +684,7 @@ export interface AutotaskQueryOptions {
   searchTerm?: string;
   companyID?: number;
   isActive?: boolean | number;
+  classification?: number;
 }
 
 // Extended query options for more advanced queries
@@ -700,3 +733,38 @@ export enum CompanyType {
   Vendor = 5,
   Partner = 6
 } 
+/**
+ * One row of Autotask's ResourceRoles entity: a resource's assignment to a
+ * billing role. Every ticket/task time entry must carry a roleID that is one
+ * of the entry's resource's ACTIVE assignments, and a ticket assigned to a
+ * resource must name one of that resource's roles too.
+ */
+export interface AutotaskResourceRole {
+  id: number;
+  resourceID: number;
+  roleID: number;
+  departmentID?: number;
+  queueID?: number;
+  hourlyRate?: number;
+  isActive?: boolean;
+}
+
+/** Autotask's Roles entity: the billing role a ResourceRoles row points at. */
+export interface AutotaskRole {
+  id: number;
+  name: string;
+  description?: string;
+  isActive?: boolean;
+  isSystemRole?: boolean;
+  hourlyRate?: number;
+}
+
+/** What autotask_search_resource_roles returns: an assignment joined to its role's name. */
+export interface AutotaskResourceRoleSummary {
+  roleID: number;
+  roleName: string;
+  resourceID: number;
+  isActive: boolean;
+  departmentID?: number | undefined;
+  hourlyRate?: number | undefined;
+}

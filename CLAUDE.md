@@ -6,12 +6,24 @@ Workflow defaults (commits, changelog, memory) come from the global `~/.claude/C
 ## Learnings
 <!-- Record non-obvious discoveries as dated entries: "## Learnings - YYYY-MM-DD" -->
 
+## Learnings - 2026-10-11
+
+- Autotask HTTP 429 is two limits. A body that mentions both "thread" and "threshold" is the concurrent-thread gate (rejected before the request is processed) and must not arm `rateLimitCooldowns` (`DEFAULT_RETRY_AFTER_SECONDS = 60`). The hourly "API threshold" 429 is the one that arms it. `AUTOTASK_MAX_INFLIGHT` (default 3) queues inside `request()`. `rawRequest()` must pass the relative path into `request()` — an absolute URL skips the 401 stale-zone retry.
+
+## Learnings - 2026-10-07
+
+- Ticket **note** attachment bytes are on the parent-scoped child `GET /TicketNotes/{id}/Attachments/{id}` (Autotask's documented retrieve-attachment call, confirmed live in #315). That is the opposite of the ticket-attachment split, where only `GET /TicketAttachments/{id}` populates `data`. `ticketNoteID` is optional on `TicketNoteAttachments`, so fail-closed `!== ticketNoteId` on the top-level row turns a real attachment into null — and `buildNotFoundMessage` then reports the first `*id` argument (`ticketNoteId`) as "not found".
+
 ## Learnings - 2026-08-10
 
 - Issue asks can be stale: #237 claimed "no Contracts tools" but search/create/update already existed (added after the issue was filed). Always scope against `src/handlers/tool.definitions.ts` before implementing "missing" tools.
 - `TOOL_CATEGORIES` in `tool.definitions.ts` is hand-maintained and drifts from `TOOL_DEFINITIONS` — nothing enforces parity (the contract write tools were absent from `financial` for months). A parity test would prevent this class of drift.
 - The intent router's entity regexes (`tool.handler.ts` `routeIntent`) matched only singular nouns (`\bcontract\b` missed "contracts") until #238 added `s?`; check the other entity branches if router misses are reported.
 - `exactOptionalPropertyTypes` is on: optional result-object fields need explicit `| undefined` in their type when assigned from possibly-undefined sources.
+
+## Learnings - 2026-09-19
+
+- `autotask_search_tickets.searchTerm` is a **ticket-number prefix** (`beginsWith` on `ticketNumber`), not a company name or free-text title filter. `autotask_router` / `routeIntent()` must never put a company name there: resolve via `searchCompanies` onto `companyID`, and map WYRE / WYRE Technology to Autotask root company id `0` with no API call. Date words like "today" belong on `createdAfter` (UTC `YYYY-MM-DD`). That's WYREAI-368.
 
 ## Learnings - 2026-09-07
 

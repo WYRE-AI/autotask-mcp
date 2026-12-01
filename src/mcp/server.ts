@@ -23,11 +23,26 @@ import { AutotaskService } from '../services/autotask.service.js';
 import { Logger } from '../utils/logger.js';
 import { McpServerConfig } from '../types/mcp.js';
 import { EnvironmentConfig, parseCredentialsFromHeaders, GatewayCredentials, getServerVersion } from '../utils/config.js';
+import { isActingUserImpersonationEnabled } from '../services/impersonation-resolver.js';
 import { AutotaskResourceHandler } from '../handlers/resource.handler.js';
 import { AutotaskToolHandler } from '../handlers/tool.handler.js';
 import { WritePolicy } from '../utils/write-policy.js';
 import { registerPromptHandlers } from './prompts.js';
-import { verifyS2sHeader, S2S_HEADER } from './s2s-verify.js';
+import {
+  verifyS2sHeader,
+  S2S_HEADER,
+  isUsableConduitS2sSecret,
+  resolveHttpListenHost,
+} from './s2s-verify.js';
+
+function readHeader(value: string | string[] | undefined): string | undefined {
+  if (typeof value === 'string' && value.length > 0) return value;
+  if (Array.isArray(value)) {
+    const first = value[0];
+    if (typeof first === 'string' && first.length > 0) return first;
+  }
+  return undefined;
+}
 
 export class AutotaskMcpServer {
   private config: McpServerConfig;
@@ -77,14 +92,54 @@ export class AutotaskMcpServer {
    * X-API-Secret / X-Integration-Code / X-API-Url contract as before. stdio
    * connections have no requestInfo and always use env-configured credentials.
    */
-  public requestFactory(): McpServerFactory {
+  public requestFactory(
+    opts: {
+      /**
+       * Honor a per-request X-Impersonation-Resource-Id in env mode. Only safe
+       * when the transport authenticates the caller first (the Node HTTP path
+       * requires X-Gateway-S2S). The Cloudflare Worker has no such ingress
+       * check, so it passes false and uses only the env default.
+       */
+      allowEnvImpersonationHeader?: boolean;
+      /**
+       * Trust X-Conduit-Acting-User-Email in gateway mode. Only true when this
+       * transport verified X-Gateway-S2S before the factory runs (Node HTTP
+       * with a usable CONDUIT_S2S_SECRET). Default false: the Worker and an
+       * insecure-dev listener never act on a caller-supplied email.
+       */
+      trustActingUserEmail?: boolean;
+    } = {}
+  ): McpServerFactory {
     const isGatewayMode = this.envConfig?.auth?.mode === 'gateway';
+    const allowEnvImpersonationHeader = opts.allowEnvImpersonationHeader ?? true;
+    const trustActingUserEmail = opts.trustActingUserEmail ?? false;
     return (ctx) => {
       let credentials: GatewayCredentials | undefined;
       if (isGatewayMode && ctx.requestInfo) {
         credentials = parseCredentialsFromHeaders(
-          Object.fromEntries(ctx.requestInfo.headers) as Record<string, string | undefined>
+          Object.fromEntries(ctx.requestInfo.headers) as Record<string, string | undefined>,
+          this.logger
         );
+        // Acting-user impersonation is opt-in: either for every tenant
+        // (AUTOTASK_IMPERSONATE_ACTING_USER) or per connection
+        // (X-Autotask-Impersonate-Acting-User, set by Conduit from the
+        // connection's stored settings). Conduit sends the email for every
+        // user, and most tenants' API users can't impersonate, so defaulting
+        // it on broke their note writes. Both are trusted only after S2S.
+        const optedIn = isActingUserImpersonationEnabled() || credentials.impersonateActingUser === true;
+        if (!trustActingUserEmail || !optedIn) delete credentials.actingUserEmail;
+        delete credentials.impersonateActingUser;
+      } else if (ctx.requestInfo && allowEnvImpersonationHeader) {
+        // Env mode over HTTP: the server is bound to one tenant's env
+        // credentials, so a per-request X-Impersonation-Resource-Id can safely
+        // override AUTOTASK_IMPERSONATION_RESOURCE_ID for this request only.
+        const impersonationResourceId = parseCredentialsFromHeaders(
+          Object.fromEntries(ctx.requestInfo.headers) as Record<string, string | undefined>,
+          this.logger
+        ).impersonationResourceId;
+        if (impersonationResourceId !== undefined) {
+          return this.createRequestServer(this.envCredentialsWithImpersonation(impersonationResourceId));
+        }
       }
       return this.createRequestServer(credentials);
     };
@@ -117,6 +172,9 @@ export class AutotaskMcpServer {
           },
           prompts: {
             listChanged: false
+          },
+          extensions: {
+            'io.modelcontextprotocol/ui': {}
           }
         },
         instructions: this.getServerInstructions()
@@ -140,6 +198,21 @@ export class AutotaskMcpServer {
   }
 
   /**
+   * Env-mode credentials with a per-request impersonation override. Never used
+   * in gateway mode: there each request carries its own tenant's credentials,
+   * and an env-level resource ID would belong to the wrong tenant.
+   */
+  private envCredentialsWithImpersonation(impersonationResourceId: number): GatewayCredentials {
+    return {
+      username: this.config.autotask.username,
+      secret: this.config.autotask.secret,
+      integrationCode: this.config.autotask.integrationCode,
+      apiUrl: this.config.autotask.apiUrl,
+      impersonationResourceId,
+    };
+  }
+
+  /**
    * Build per-request service + handlers from gateway credentials.
    * Returns fully isolated instances that won't be affected by concurrent requests.
    */
@@ -154,6 +227,10 @@ export class AutotaskMcpServer {
     if (credentials.apiUrl) autotaskConfig.apiUrl = credentials.apiUrl;
     if (credentials.impersonationResourceId) {
       autotaskConfig.impersonationResourceId = credentials.impersonationResourceId;
+    } else if (credentials.actingUserEmail) {
+      // An explicit resource ID wins; otherwise resolve the acting user's
+      // resource by email, lazily, on the first write.
+      autotaskConfig.actingUserEmail = credentials.actingUserEmail;
     }
 
     const requestConfig: McpServerConfig = {
@@ -259,7 +336,8 @@ export class AutotaskMcpServer {
         );
         return {
           content: result.content,
-          isError: result.isError
+          isError: result.isError,
+          structuredContent: result.structuredContent
         };
       } catch (error) {
         this.logger.error(`Failed to call tool ${request.params.name}:`, error);
@@ -305,12 +383,70 @@ export class AutotaskMcpServer {
   }
 
   /**
-   * Start with HTTP Streamable transport
-   * In gateway mode, credentials are extracted from request headers on each request
+   * Listen address of the HTTP server. Undefined until the HTTP transport is listening.
+   */
+  boundHttpAddress(): { address: string; port: number } | undefined {
+    const address = this.httpServer?.address();
+    if (!address || typeof address === 'string') return undefined;
+    return { address: address.address, port: address.port };
+  }
+
+  /**
+   * Secret for X-Gateway-S2S. Read at HTTP startup, not per request.
+   * Empty and known placeholders are fail-closed: the process exits unless
+   * MCP_ALLOW_INSECURE_DEV=1. The secret value is never written to logs.
+   */
+  private resolveHttpS2sSecret(): string {
+    const trimmed = (process.env.CONDUIT_S2S_SECRET ?? '').trim();
+    if (isUsableConduitS2sSecret(trimmed)) return trimmed;
+
+    const placeholder = trimmed.length > 0;
+    if (process.env.MCP_ALLOW_INSECURE_DEV === '1') {
+      const why = placeholder
+        ? 'CONDUIT_S2S_SECRET is a known placeholder'
+        : 'CONDUIT_S2S_SECRET is empty';
+      this.logger.error(
+        `SECURITY WARNING: ${why} and MCP_ALLOW_INSECURE_DEV=1. ` +
+          'HTTP /mcp is not enforcing X-Gateway-S2S and listens on 127.0.0.1 only. ' +
+          'Do not use this outside local development.'
+      );
+      return '';
+    }
+
+    const why = placeholder
+      ? 'CONDUIT_S2S_SECRET is a known placeholder value, not a real service-to-service secret.'
+      : 'CONDUIT_S2S_SECRET is empty.';
+    this.logger.error(
+      `Refusing to start HTTP transport: ${why} ` +
+        'An empty or placeholder secret would accept unauthenticated /mcp requests (CWE-306). ' +
+        'Set CONDUIT_S2S_SECRET to the gateway-provisioned secret, or set MCP_ALLOW_INSECURE_DEV=1 for local development only.'
+    );
+    process.exit(1);
+  }
+
+  /**
+   * Start with HTTP Streamable transport.
+   * Refuses to listen without a usable CONDUIT_S2S_SECRET unless
+   * MCP_ALLOW_INSECURE_DEV=1, which forces 127.0.0.1. A configured secret
+   * honors MCP_HTTP_HOST. In gateway mode, credentials are extracted from
+   * request headers on each request and missing headers are rejected.
    */
   private async startHttpTransport(): Promise<void> {
-    const port = this.envConfig?.transport?.port || 8080;
-    const host = this.envConfig?.transport?.host || '0.0.0.0';
+    const port = this.envConfig?.transport?.port ?? 8080;
+    const s2sSecret = this.resolveHttpS2sSecret();
+    const listen = resolveHttpListenHost({
+      s2sSecret,
+      configuredHost: this.envConfig?.transport?.host,
+      explicitHost: process.env.MCP_HTTP_HOST,
+    });
+    if (listen.overriddenHost !== undefined) {
+      this.logger.error(
+        `WARNING: MCP_HTTP_HOST=${listen.overriddenHost} is not 127.0.0.1. ` +
+          'MCP_ALLOW_INSECURE_DEV=1 without a usable CONDUIT_S2S_SECRET cannot listen there. ' +
+          'Binding 127.0.0.1 only.'
+      );
+    }
+    const host = listen.host;
     const isGatewayMode = this.envConfig?.auth?.mode === 'gateway';
 
     // One dual-era handler for the process: modern (2026-07-28 envelope)
@@ -318,7 +454,7 @@ export class AutotaskMcpServer {
     // default stateless fallback ('stateless') — a fresh factory-built server
     // per request, exactly the per-request stateless idiom this server has
     // always used. Legacy GET/DELETE session operations answer 405 by design.
-    this.mcpHandler = createMcpHandler(this.requestFactory(), {
+    this.mcpHandler = createMcpHandler(this.requestFactory({ trustActingUserEmail: Boolean(s2sSecret) }), {
       legacy: 'stateless',
       onerror: (error) => this.logger.error('MCP handler error:', error),
     });
@@ -327,7 +463,17 @@ export class AutotaskMcpServer {
     });
 
     this.httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
-      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      // Only the path is used, so parse against a fixed base rather than the
+      // client-supplied Host header. A target that still cannot be parsed (e.g. "//")
+      // must answer 400, never throw out of the listener.
+      let url: URL;
+      try {
+        url = new URL(req.url || '/', 'http://localhost');
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Bad request' }));
+        return;
+      }
 
       // CORS headers applied to every response so browser-based MCP clients
       // (e.g. claude.ai custom connectors) can reach the server. '*' is safe
@@ -370,25 +516,21 @@ export class AutotaskMcpServer {
       // request in both eras; nothing is shared between requests)
       if (url.pathname === '/mcp') {
         // Gateway S2S verification (gateway#377 parity). Runs before any
-        // credential extraction — see src/mcp/s2s-verify.ts. Empty secret
-        // means S2S enforcement isn't provisioned for this vendor yet, so
-        // we don't call verifyS2sHeader at all (dark-by-default).
-        const s2sSecret = process.env.CONDUIT_S2S_SECRET || '';
-        if (s2sSecret) {
-          const s2sHeader = req.headers[S2S_HEADER] as string | undefined;
-          if (!verifyS2sHeader(s2sHeader, s2sSecret)) {
-            this.logger.warn('Rejected request with missing/invalid gateway S2S header');
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              jsonrpc: '2.0',
-              error: {
-                code: -32001,
-                message: 'Unauthorized: missing or invalid gateway S2S authentication header',
-              },
-              id: null,
-            }));
-            return;
-          }
+        // credential extraction — see src/mcp/s2s-verify.ts. An empty
+        // s2sSecret is only reachable when MCP_ALLOW_INSECURE_DEV=1; startup
+        // refuses otherwise. A configured secret is always enforced.
+        if (s2sSecret && !verifyS2sHeader(readHeader(req.headers[S2S_HEADER]), s2sSecret)) {
+          this.logger.warn('Rejected request with missing/invalid gateway S2S header');
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32001,
+              message: 'Unauthorized: missing or invalid X-Gateway-S2S header',
+            },
+            id: null,
+          }));
+          return;
         }
 
         // In gateway mode, require the injected credential headers up front.
@@ -441,8 +583,12 @@ export class AutotaskMcpServer {
 
     await new Promise<void>((resolve) => {
       this.httpServer!.listen(port, host, () => {
-        this.logger.info(`Autotask MCP Server listening on http://${host}:${port}/mcp`);
-        this.logger.info(`Health check available at http://${host}:${port}/health`);
+        const bound = this.httpServer!.address();
+        const shown = bound && typeof bound !== 'string'
+          ? `${bound.address}:${bound.port}`
+          : `${host}:${port}`;
+        this.logger.info(`Autotask MCP Server listening on http://${shown}/mcp`);
+        this.logger.info(`Health check available at http://${shown}/health`);
         this.logger.info(`Authentication mode: ${isGatewayMode ? 'gateway (header-based)' : 'env (environment variables)'}`);
         resolve();
       });

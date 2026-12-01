@@ -16,6 +16,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_search_companies` | Search for companies | `searchTerm`, `isActive`, `page`, `pageSize` |
+| `autotask_get_company` | Get one company by ID with all fields and picklist labels (classification, type) | `companyID` |
 | `autotask_create_company` | Create a new company | `companyName` (required), `phone`, `companyType` |
 | `autotask_update_company` | Update a company | `id` (required), any updatable field |
 
@@ -31,14 +32,15 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_search_tickets` | Search for tickets | `searchTerm`, `companyID`, `status`, `priority`, `queueID`, `assignedResourceID` |
-| `autotask_get_ticket_details` | Get full ticket details | `ticketId` (required) |
+| `autotask_get_ticket_details` | Get one ticket: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs) and recent notes, then the full ticket record as JSON | `ticketID` (required), `fullDetails` (untruncated description/resolution and all UDFs) |
 | `autotask_create_ticket` | Create a new ticket | `title`, `companyID` (required), `priority`, `status`, `queueID`, `description` |
 
 ## Time Entries
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| `autotask_create_time_entry` | Log time against a ticket | `ticketID` (required), `hoursWorked` (required), `summaryNotes`, `dateWorked`, `resourceID` |
+| `autotask_create_time_entry` | Log time against a ticket | `ticketID` (required), `hoursWorked` (required), `summaryNotes`, `internalNotes`, `dateWorked`, `resourceID` |
+| `autotask_search_time_entries` | Search time entries. Each entry includes `summaryNotes` and `internalNotes` | `resourceId`, `ticketId`, `taskId`, `dateWorkedAfter`, `dateWorkedBefore`, `approvalStatus`, `billable` |
 
 ## Projects
 
@@ -83,6 +85,8 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 |------|-------------|----------------|
 | `autotask_get_ticket_attachment` | Get a ticket attachment | `ticketId`, `attachmentId` (both required) |
 | `autotask_search_ticket_attachments` | Search attachments on a ticket | `ticketId` (required) |
+| `autotask_get_ticket_note_attachment` | Get an attachment on a ticket note (e.g. a pasted screenshot) | `ticketNoteId`, `attachmentId` (both required) |
+| `autotask_search_ticket_note_attachments` | Search attachments on a ticket note | `ticketNoteId` (required) |
 
 ## Financial
 
@@ -94,6 +98,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | `autotask_get_quote` | Get a quote | `id` (required) |
 | `autotask_search_quotes` | Search quotes | `companyID` |
 | `autotask_create_quote` | Create a quote | `name`, `companyID` (required) |
+| `autotask_update_opportunity` | Update an opportunity | `opportunityId` (required), plus any field in the tool schema (stage, status, per-period revenue/cost, UDFs, …) |
 | `autotask_search_contracts` | Search contracts | `companyID` |
 | `autotask_search_invoices` | Search invoices | `companyID` |
 
