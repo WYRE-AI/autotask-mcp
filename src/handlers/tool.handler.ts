@@ -1026,11 +1026,15 @@ export class AutotaskToolHandler {
   }
 
   private async loadParent(kind: 'Ticket' | 'Task', id: number): Promise<{ assignedResourceID?: number | null; assignedResourceRoleID?: number | null }> {
-    const parent = kind === 'Ticket'
-      ? await this.autotaskService.getTicket(id)
-      : await this.autotaskService.getTask(id);
+    let status: number | undefined;
+    let parent: unknown;
+    if (kind === 'Ticket') {
+      ({ ticket: parent, status } = await this.autotaskService.getTicketWithStatus(id));
+    } else {
+      parent = await this.autotaskService.getTask(id);
+    }
     if (parent === null) {
-      throw new Error(`No ${kind} found matching "${id}"`);
+      throw new Error(`No ${kind} found matching "${id}"${status === 404 ? ' (HTTP 404)' : ''}`);
     }
     return parent as { assignedResourceID?: number | null; assignedResourceRoleID?: number | null };
   }
@@ -1176,7 +1180,9 @@ export class AutotaskToolHandler {
         if (payload.resolution !== undefined) {
           // Same per-ticket lock as appendToResolution, so a replacement can't
           // land between an append's reread and its PATCH and be erased.
-          await withResolutionLock(`${s.getTenantKey() ?? ''}:${ticketId}`, () => s.updateTicket(ticketId, payload));
+          // No PUT fallback: a PUT carrying only some fields can clear the rest
+          // of the ticket, so a PATCH 404 fails with the vendor status instead.
+          await withResolutionLock(`${s.getTenantKey() ?? ''}:${ticketId}`, () => s.updateTicket(ticketId, payload, { putFallback: false }));
         } else {
           await s.updateTicket(ticketId, payload);
         }
@@ -1990,10 +1996,10 @@ export class AutotaskToolHandler {
     const appendCall = `call autotask_update_ticket with ticketId ${ticketId} and resolution set to the existing text + "\\r\\n\\r\\n" + the summaryNotes (omit the separator if it was empty)`;
     const howToAppend = `read the current Resolution with autotask_get_ticket_details (fullDetails: true) and ${appendCall}`;
     type PartialKind = 'not-applied' | 'over-limit' | 'unconfirmed';
-    const partial = (reason: string, kind: PartialKind = 'not-applied') => {
+    const partial = (reason: string, kind: PartialKind = 'not-applied', lengths?: { before: number; expected: number }) => {
       const warning =
         kind === 'unconfirmed'
-          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved. Read the current Resolution with autotask_get_ticket_details (fullDetails: true); only if the summaryNotes are missing, ${appendCall}.`
+          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved, so do not re-send it blindly. Read the current Resolution with autotask_get_ticket_details (fullDetails: true) and compare it with the state before this call (resolutionLengthBefore characters) and the expected result (expectedResolutionLength characters, the earlier text + "\\r\\n\\r\\n" + the summaryNotes). If it matches the expected result, nothing is left to do. If it is still the earlier text, ${appendCall}. If it matches neither (someone else edited it), reconcile it manually; finding the summary somewhere in the text does not prove this append landed.`
           : kind === 'over-limit'
             ? `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, shorten the text to add or edit the current Resolution so the combined value is at most ${RESOLUTION_MAX_LENGTH} characters, then call autotask_update_ticket with ticketId ${ticketId} and that resolution.`
             : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${howToAppend}.`;
@@ -2003,6 +2009,7 @@ export class AutotaskToolHandler {
           timeEntryCreated: true,
           resolutionAppended: false,
           ...(kind === 'unconfirmed' && { resolutionWriteUnconfirmed: true }),
+          ...(lengths && { resolutionLengthBefore: lengths.before, expectedResolutionLength: lengths.expected }),
           warning,
         },
         message: kind === 'unconfirmed'
@@ -2036,15 +2043,38 @@ export class AutotaskToolHandler {
         return {
           failure: writeDefinitelyRejected(error)
             ? partial(`updating the ticket failed: ${describeFailure(error)}`)
-            : partial(`updating the ticket failed without a definite answer: ${describeFailure(error)}`, 'unconfirmed'),
+            : partial(`updating the ticket failed without a definite answer: ${describeFailure(error)}`, 'unconfirmed', { before: current.length, expected: next.length }),
         };
       }
-      return { next };
+      // Best-effort read-back, still under the lock. There is no version
+      // check on Tickets, so this can't stop a writer outside this process
+      // (Autotask UI, another integration or server) from racing the PATCH,
+      // but it does report when the saved value isn't what we wrote.
+      let verified: boolean | null = null;
+      try {
+        const { ticket: after } = await s.getTicketWithStatus(ticketId);
+        if (after) verified = (after.resolution ?? '') === next;
+      } catch (error) {
+        this.logger.debug(`Resolution read-back for ticket ${ticketId} failed; result left unverified:`, { status: vendorStatus(error) });
+      }
+      return { next, verified };
     });
     if ('failure' in outcome) return outcome.failure;
-    const next = outcome.next;
+    const { next, verified } = outcome;
+    if (verified === false) {
+      return {
+        result: {
+          timeEntryId: id,
+          resolutionAppended: true,
+          resolutionVerified: false,
+          resolutionLength: next.length,
+          warning: `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was updated, but reading it back returned different text: someone else changed it at about the same time. Do NOT create the time entry again. Check the Resolution with autotask_get_ticket_details (fullDetails: true) and reconcile it manually if the summaryNotes or the other edit are missing.`,
+        },
+        message: `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId}, but the read-back did not match (concurrent edit?).`,
+      };
+    }
     return {
-      result: { timeEntryId: id, resolutionAppended: true, resolutionLength: next.length },
+      result: { timeEntryId: id, resolutionAppended: true, resolutionVerified: verified, resolutionLength: next.length },
       message: `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId} (now ${next.length} characters).`,
     };
   }
@@ -2059,7 +2089,8 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
-    this.logger.debug(`Calling tool: ${name}`, args);
+    // Argument names only: values can hold customer PII (a Resolution, notes, emails).
+    this.logger.debug(`Calling tool: ${name}`, { argNames: Object.keys(args ?? {}) });
 
     try {
       const handler = this.getDispatchTable().get(name);

@@ -819,9 +819,9 @@ export class AutotaskHttpClient {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`);
       return { ticket: ((res as any)?.item ?? (res as any)) || null };
     } catch (err) {
-      const status = (err as { status?: number })?.status;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (status === 404 || msg.includes('HTTP 404')) return { ticket: null, status: 404 };
+      // Numeric status only: a message that merely mentions "HTTP 404" (e.g.
+      // in vendor detail) must keep its real status.
+      if ((err as { status?: number })?.status === 404) return { ticket: null, status: 404 };
       throw err;
     }
   }

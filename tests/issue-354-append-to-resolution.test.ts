@@ -125,14 +125,25 @@ describe('autotask_update_ticket resolution', () => {
 
 describe('autotask_create_time_entry appendToResolution', () => {
   test('empty resolution: PATCH resolution is exactly summaryNotes, with only id + resolution', async () => {
-    const fetchMock = mockApi({ ticketGets: [ticketWith('')] });
+    const fetchMock = mockApi({ ticketGets: [ticketWith(''), ticketWith(''), ticketWith('B')] });
     const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
 
     expect(result.isError).toBeFalsy();
-    expect(routes(fetchMock)).toEqual(['GET /Tickets/100', 'POST /TimeEntries', 'GET /Tickets/100', 'PATCH /Tickets']);
+    // preflight, create, reread, PATCH, read-back
+    expect(routes(fetchMock)).toEqual(['GET /Tickets/100', 'POST /TimeEntries', 'GET /Tickets/100', 'PATCH /Tickets', 'GET /Tickets/100']);
     expect(bodyOf(fetchMock, 'PATCH /Tickets')).toEqual({ id: 100, resolution: 'B' });
     const data = payload(result).data;
-    expect(data).toMatchObject({ timeEntryId: 4242, resolutionAppended: true, resolutionLength: 1 });
+    expect(data).toMatchObject({ timeEntryId: 4242, resolutionAppended: true, resolutionVerified: true, resolutionLength: 1 });
+  });
+
+  test('a read-back that differs from what was written is reported, not hidden', async () => {
+    mockApi({ ticketGets: [ticketWith('A'), ticketWith('A'), ticketWith('Edited elsewhere')] });
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBeFalsy();
+    const data = payload(result).data;
+    expect(data).toMatchObject({ timeEntryId: 4242, resolutionAppended: true, resolutionVerified: false });
+    expect(data.warning).toMatch(/do NOT create the time entry again/i);
+    expect(data.warning).toMatch(/reconcile/);
   });
 
   test('existing resolution: joined with a blank line, "A\\r\\n\\r\\nB"', async () => {
@@ -266,6 +277,22 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(routes(fetchMock)).not.toContain('POST /TimeEntries');
   });
 
+  test('role lookup keeps HTTP 404 when the ticket is gone', async () => {
+    mockApi({ ticketGets: [{ status: 404, body: { errors: ['not found'] } }] });
+    const { roleID: _omit, ...noRole } = baseArgs as Record<string, unknown>;
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...noRole });
+    expect(result.isError).toBe(true);
+    expect(payload(result).error).toMatch(/No Ticket found matching "100" \(HTTP 404\)/);
+  });
+
+  test('a non-404 failure that mentions "HTTP 404" in its detail keeps its real status', async () => {
+    mockApi({ ticketGets: [{ status: 500, body: { errors: ['upstream said HTTP 404 once'] } }] });
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBe(true);
+    expect(payload(result).error).toMatch(/HTTP 500/);
+    expect(payload(result).error).not.toMatch(/not found \(HTTP 404\)/);
+  });
+
   test('taskID 0 is rejected before the preflight GET', async () => {
     const fetchMock = mockApi();
     const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs, taskID: 0 });
@@ -327,9 +354,13 @@ describe('autotask_create_time_entry appendToResolution', () => {
     const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
     expect(result.isError).toBeFalsy();
     const data = payload(result).data;
-    expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false, resolutionWriteUnconfirmed: true });
+    expect(data).toMatchObject({
+      timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false, resolutionWriteUnconfirmed: true,
+      resolutionLengthBefore: 1, expectedResolutionLength: 6, // "A" + "\r\n\r\n" + "B"
+    });
     expect(data.warning).toMatch(/could not be confirmed/);
-    expect(data.warning).toMatch(/only if the summaryNotes are missing/);
+    expect(data.warning).toMatch(/If it is still the earlier text/);
+    expect(data.warning).toMatch(/does not prove this append landed/);
     expect(data.warning).not.toMatch(/was NOT updated/);
   });
 
@@ -413,12 +444,20 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
     expect(sent.some((r) => r.route.startsWith('PUT '))).toBe(false);
   });
 
-  test('(c) autotask_update_ticket still falls back to PUT on PATCH 404', async () => {
+  test('(c) autotask_update_ticket with resolution never falls back to PUT on PATCH 404', async () => {
     const { sent, state } = mockStatefulApi({ patchStatus: () => 404 });
     const result = await makeHandler().callTool('autotask_update_ticket', { ticketId: 100, resolution: 'New' });
+    expect(result.isError).toBe(true);
+    expect(payload(result).error).toMatch(/404/);
+    expect(sent.map((r) => r.route)).toEqual(['PATCH /Tickets']);
+    expect(state[100]).toBe('A');
+  });
+
+  test('(c) autotask_update_ticket without resolution still falls back to PUT on PATCH 404', async () => {
+    const { sent } = mockStatefulApi({ patchStatus: () => 404 });
+    const result = await makeHandler().callTool('autotask_update_ticket', { ticketId: 100, status: 5 });
     expect(result.isError).toBeFalsy();
     expect(sent.map((r) => r.route)).toEqual(['PATCH /Tickets', 'PUT /Tickets/100']);
-    expect(state[100]).toBe('New');
   });
 
   test('(d) a failed holder does not block the next append on the same ticket', async () => {
@@ -448,9 +487,13 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
       waiters.filter((w) => w.id === id).forEach((w) => w.resolve());
       if (id === held) await gate;
     };
-    const arrival = (id: number) => arrived.includes(id)
+    // Bounded: a missing arrival fails the test instead of hanging it.
+    const arrival = (id: number, ms = 2000) => arrived.includes(id)
       ? Promise.resolve()
-      : new Promise<void>((resolve) => waiters.push({ id, resolve }));
+      : Promise.race([
+        new Promise<void>((resolve) => waiters.push({ id, resolve })),
+        new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`PATCH for ticket ${id} never arrived`)), ms).unref?.()),
+      ]);
     return { patchGate, release, arrived, arrival };
   }
 
@@ -459,13 +502,17 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
     const { state } = mockStatefulApi({ patchGate: g.patchGate });
     const h = makeHandler();
     const p100 = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B1' });
-    await g.arrival(100); // ticket 100 now holds its lock, paused inside the PATCH
-    const p101 = h.callTool('autotask_create_time_entry', { ...baseArgs, ticketID: 101, summaryNotes: 'B2' });
-    await g.arrival(101); // would never resolve with a global lock
-    expect(g.arrived).toEqual([100, 101]);
-    expect(state[100]).toBe('A'); // 100 still held
-    g.release();
-    await Promise.all([p100, p101]);
+    let p101: Promise<unknown> | undefined;
+    try {
+      await g.arrival(100); // ticket 100 now holds its lock, paused inside the PATCH
+      p101 = h.callTool('autotask_create_time_entry', { ...baseArgs, ticketID: 101, summaryNotes: 'B2' });
+      await g.arrival(101); // times out with a global lock
+      expect(g.arrived).toEqual([100, 101]);
+      expect(state[100]).toBe('A'); // 100 still held
+    } finally {
+      g.release();
+      await Promise.allSettled([p100, p101]);
+    }
     expect(state[100]).toBe('A\r\n\r\nB1');
     expect(state[101]).toBe('Z\r\n\r\nB2');
   });
@@ -475,13 +522,17 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
     const { state, sent } = mockStatefulApi({ patchGate: g.patchGate });
     const h = makeHandler();
     const append = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B' });
-    await g.arrival(100);
-    const replace = h.callTool('autotask_update_ticket', { ticketId: 100, resolution: 'R' });
-    await new Promise((r) => setTimeout(r, 30));
-    // The replacement has not reached Autotask while the append holds the lock.
-    expect(sent.filter((r) => r.route === 'PATCH /Tickets').map((r) => r.body.resolution)).toEqual(['A\r\n\r\nB']);
-    g.release();
-    await Promise.all([append, replace]);
+    let replace: Promise<unknown> | undefined;
+    try {
+      await g.arrival(100);
+      replace = h.callTool('autotask_update_ticket', { ticketId: 100, resolution: 'R' });
+      await new Promise((r) => setTimeout(r, 30));
+      // The replacement has not reached Autotask while the append holds the lock.
+      expect(sent.filter((r) => r.route === 'PATCH /Tickets').map((r) => r.body.resolution)).toEqual(['A\r\n\r\nB']);
+    } finally {
+      g.release();
+      await Promise.allSettled([append, replace]);
+    }
     expect(state[100]).toBe('R'); // sequential order append -> replace, nothing erased
   });
 
@@ -490,10 +541,13 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
     const { sent } = mockStatefulApi({ patchGate: async (id) => { if (sent.filter((r) => r.route === 'PATCH /Tickets').length === 1) await g.patchGate(id); } });
     const h = makeHandler();
     const append = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B' });
-    await g.arrival(100);
-    const status = await h.callTool('autotask_update_ticket', { ticketId: 100, status: 5 });
-    expect(status.isError).toBeFalsy();
-    g.release();
-    await append;
+    try {
+      await g.arrival(100);
+      const status = await h.callTool('autotask_update_ticket', { ticketId: 100, status: 5 });
+      expect(status.isError).toBeFalsy();
+    } finally {
+      g.release();
+      await Promise.allSettled([append]);
+    }
   });
 });
