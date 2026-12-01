@@ -235,6 +235,49 @@ describe('getServiceCallSchedule', () => {
     expect(second.truncated.serviceCalls).toBe(false);
   });
 
+  test('resourceId: a capped link read stops the continuation before unchecked calls', async () => {
+    // 250 candidates. The first 200 (one IN chunk) hold exactly 2000 links, so
+    // the link read stops at its cap and never reads links for calls 201-250.
+    // Call 220 is the only one assigned to tech 30.
+    const scs = Array.from({ length: 250 }, (_, i) => ({ id: i + 1, lastModifiedDateTime: '2026-11-19T12:00:00Z' }));
+    const links = [
+      ...Array.from({ length: 2000 }, (_, i) => ({ id: 100000 + i, serviceCallID: Math.floor(i / 10) + 1, ticketID: 9001 })),
+      { id: 200220, serviceCallID: 220, ticketID: 9001 },
+    ];
+    const assignments = [{ id: 300220, serviceCallTicketID: 200220, resourceID: 30 }];
+    mockFetch((path, body) => {
+      if (path === '/ServiceCalls/query') return { items: applyFilters(scs, body), pageDetails: {} };
+      if (path === '/ServiceCallTickets/query') return { items: applyFilters(links, body), pageDetails: {} };
+      if (path === '/ServiceCallTicketResources/query') return { items: applyFilters(assignments, body), pageDetails: {} };
+      if (path === '/Tickets/query') return { items: applyFilters(TICKETS, body), pageDetails: {} };
+      throw new Error(`unexpected route ${path}`);
+    });
+    const service = new AutotaskService(config, logger);
+    const opts = { lastModifiedAfter: '2026-11-19T00:00:00Z', resourceId: 30, includeTicketSummary: false };
+    const first = await service.getServiceCallSchedule(opts);
+    expect(first.serviceCalls).toEqual([]);
+    expect(first.truncated.serviceCalls).toBe(true);
+    // Continue after the last fully checked call (200), not after 250.
+    expect(first.nextAfterServiceCallId).toBe(200);
+    const second = await service.getServiceCallSchedule({ ...opts, afterServiceCallId: first.nextAfterServiceCallId! });
+    expect(second.serviceCalls.map(c => c.id)).toEqual([220]);
+    expect(second.nextAfterServiceCallId).toBeUndefined();
+  });
+
+  test('resourceId: no continuation when not even the first chunk could be checked', async () => {
+    const scs = Array.from({ length: 5 }, (_, i) => ({ id: i + 1, lastModifiedDateTime: '2026-11-19T12:00:00Z' }));
+    const links = Array.from({ length: 2001 }, (_, i) => ({ id: 100000 + i, serviceCallID: (i % 5) + 1, ticketID: 9001 }));
+    mockFetch((path, body) => {
+      if (path === '/ServiceCalls/query') return { items: applyFilters(scs, body), pageDetails: {} };
+      if (path === '/ServiceCallTickets/query') return { items: applyFilters(links, body), pageDetails: {} };
+      if (path === '/ServiceCallTicketResources/query') return { items: [], pageDetails: {} };
+      throw new Error(`unexpected route ${path}`);
+    });
+    const service = new AutotaskService(config, logger);
+    await expect(service.getServiceCallSchedule({ lastModifiedAfter: '2026-11-19T00:00:00Z', resourceId: 30 }))
+      .rejects.toThrow(/Narrow the window/);
+  });
+
   test('an explicit empty serviceCallIds list reads nothing', async () => {
     const { spy } = mockFetch(scheduleResponder());
     const service = new AutotaskService(config, logger);

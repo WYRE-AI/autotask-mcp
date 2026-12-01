@@ -3185,6 +3185,8 @@ export class AutotaskService {
    * chunks, stopping at `cap` total rows. `truncated` is true only when a row
    * was actually left out: once the cap is reached, each remaining chunk is
    * probed for a single row, so an exact fit is not reported as truncated.
+   * `completeIds` is how many leading `ids` had every matching row read (all
+   * of them unless truncated: then every ID before the chunk that hit the cap).
    */
   private async queryIn<T>(
     http: AutotaskHttpClient,
@@ -3194,9 +3196,10 @@ export class AutotaskService {
     extraFilters: QueryFilter[],
     cap: number,
     includeFields?: readonly string[]
-  ): Promise<{ items: T[]; truncated: boolean }> {
+  ): Promise<{ items: T[]; truncated: boolean; completeIds: number }> {
     const items: T[] = [];
     let truncated = false;
+    let completeIds = ids.length;
     for (let i = 0; i < ids.length; i += IN_FILTER_CHUNK_SIZE) {
       const remaining = cap - items.length;
       const chunk = ids.slice(i, i + IN_FILTER_CHUNK_SIZE);
@@ -3204,6 +3207,7 @@ export class AutotaskService {
         const probe = await http.query<T>(entity, [{ op: 'in', field, value: chunk }, ...extraFilters], { maxRecords: 1 });
         if (probe.length > 0) {
           truncated = true;
+          completeIds = i;
           break;
         }
         continue;
@@ -3217,11 +3221,12 @@ export class AutotaskService {
       if (rows.length > remaining) {
         items.push(...rows.slice(0, remaining));
         truncated = true;
+        completeIds = i;
         break;
       }
       items.push(...rows);
     }
-    return { items, truncated };
+    return { items, truncated, completeIds };
   }
 
   /**
@@ -3229,29 +3234,58 @@ export class AutotaskService {
    * `resourceId`. The assignment read filters on resourceID at the vendor, so
    * other technicians' assignments cannot use up its row budget. Also returns
    * the ticket links it read, so callers can reuse them.
+   *
+   * `evaluated` is how many leading `serviceCalls` were fully checked: all of
+   * their ticket links and that resource's assignments on them were read.
+   * Matches beyond that prefix may be missing when a read hit its cap.
    */
   private async serviceCallIdsForResource(
     http: AutotaskHttpClient,
     serviceCalls: AutotaskServiceCall[],
     resourceId: number
-  ): Promise<{ ids: Set<number>; truncated: boolean; links: { items: AutotaskServiceCallTicket[]; truncated: boolean } }> {
+  ): Promise<{
+    ids: Set<number>;
+    truncated: boolean;
+    evaluated: number;
+    links: { items: AutotaskServiceCallTicket[]; truncated: boolean };
+  }> {
     const scIds = serviceCalls.map(c => c.id).filter((id): id is number => typeof id === 'number');
-    if (scIds.length === 0) return { ids: new Set(), truncated: false, links: { items: [], truncated: false } };
+    if (scIds.length === 0) {
+      return { ids: new Set(), truncated: false, evaluated: serviceCalls.length, links: { items: [], truncated: false } };
+    }
     const links = await this.queryIn<AutotaskServiceCallTicket>(
       http, 'ServiceCallTickets', 'serviceCallID', scIds, [], SERVICE_CALL_SCHEDULE_MAX_TICKET_LINKS
     );
     const linkIds = links.items.map(l => l.id).filter((id): id is number => typeof id === 'number');
-    if (linkIds.length === 0) return { ids: new Set(), truncated: links.truncated, links };
-    const assigned = await this.queryIn<AutotaskServiceCallTicketResource>(
-      http, 'ServiceCallTicketResources', 'serviceCallTicketID', linkIds,
-      [{ op: 'eq', field: 'resourceID', value: resourceId }], SERVICE_CALL_SCHEDULE_MAX_RESOURCE_LINKS
-    );
+    const assigned = linkIds.length > 0
+      ? await this.queryIn<AutotaskServiceCallTicketResource>(
+        http, 'ServiceCallTicketResources', 'serviceCallTicketID', linkIds,
+        [{ op: 'eq', field: 'resourceID', value: resourceId }], SERVICE_CALL_SCHEDULE_MAX_RESOURCE_LINKS
+      )
+      : { items: [], truncated: false, completeIds: 0 };
     const assignedLinkIds = new Set(assigned.items.map(r => r.serviceCallTicketID));
     const ids = new Set<number>();
     for (const l of links.items) {
       if (typeof l.serviceCallID === 'number' && assignedLinkIds.has(l.id)) ids.add(l.serviceCallID);
     }
-    return { ids, truncated: links.truncated || assigned.truncated, links };
+
+    // Which candidates were fully checked: every link read (the service call
+    // sits in the link read's complete prefix) and every one of those links in
+    // the assignment read's complete prefix.
+    const linksComplete = new Set(scIds.slice(0, links.completeIds));
+    const assignedComplete = new Set(linkIds.slice(0, assigned.truncated ? assigned.completeIds : linkIds.length));
+    const incomplete = new Set<number>();
+    for (const l of links.items) {
+      if (typeof l.serviceCallID === 'number' && typeof l.id === 'number' && !assignedComplete.has(l.id)) {
+        incomplete.add(l.serviceCallID);
+      }
+    }
+    let evaluated = 0;
+    for (const c of serviceCalls) {
+      if (typeof c.id === 'number' && (!linksComplete.has(c.id) || incomplete.has(c.id))) break;
+      evaluated++;
+    }
+    return { ids, truncated: links.truncated || assigned.truncated, evaluated, links };
   }
 
   /**
@@ -3319,6 +3353,26 @@ export class AutotaskService {
         // those calls still show and unrelated assignments cannot crowd a
         // matching call out before maxServiceCalls is applied.
         const match = await this.serviceCallIdsForResource(http, serviceCalls, options.resourceId);
+        let linksTruncated = match.truncated;
+        if (windowMode && match.truncated) {
+          // A capped link or assignment read means candidates after the
+          // evaluated prefix were never checked. Return matches from that
+          // prefix only and continue right after it, so a later page checks
+          // the rest instead of the continuation (or a delta checkpoint)
+          // skipping past them.
+          if (match.evaluated === 0) {
+            throw new Error(
+              'The resourceId filter could not check any service call in this window: the first ' +
+              `${IN_FILTER_CHUNK_SIZE} service calls have more ticket links or assignments than one read allows. ` +
+              'Narrow the window (startAfter/startBefore or a later lastModifiedAfter) and try again.'
+            );
+          }
+          serviceCalls = serviceCalls.slice(0, match.evaluated);
+          truncated.serviceCalls = true;
+          nextAfterServiceCallId = serviceCalls[serviceCalls.length - 1]?.id;
+          // Every kept candidate had all of its links read.
+          linksTruncated = false;
+        }
         const matches = serviceCalls.filter(c => typeof c.id === 'number' && match.ids.has(c.id));
         if (matches.length > max) {
           truncated.serviceCalls = true;
@@ -3328,7 +3382,7 @@ export class AutotaskService {
           serviceCalls = matches;
         }
         const kept = new Set(serviceCalls.map(c => c.id));
-        links = { items: match.links.items.filter(l => kept.has(l.serviceCallID)), truncated: match.truncated };
+        links = { items: match.links.items.filter(l => kept.has(l.serviceCallID)), truncated: linksTruncated };
       } else {
         const scIds = serviceCalls.map(c => c.id).filter((id): id is number => typeof id === 'number');
         links = scIds.length > 0
