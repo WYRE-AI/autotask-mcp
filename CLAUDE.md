@@ -6,11 +6,12 @@ Workflow defaults (commits, changelog, memory) come from the global `~/.claude/C
 ## Things agents get wrong here
 
 - **No top-level `anyOf` / `oneOf` / `allOf` in tool input schemas** (`src/handlers/tool.definitions.ts`). Anthropic's API rejects them. Express alternatives in the description or validate in the handler.
-- **Commit prefixes drive semantic-release** (`.releaserc.json`, `.github/workflows/release.yml`). `feat:` cuts a minor and `fix:` a patch; `docs:`, `chore:`, `test:`, `ci:` and `refactor:` do not release. Pick the prefix deliberately, and never hand-edit `CHANGELOG.md` or version fields.
+- **Commit prefixes drive semantic-release** (`.releaserc.json`, `.github/workflows/release.yml`). `feat:` cuts a minor and `fix:` a patch; `docs:`, `chore:`, `test:`, `ci:` and `refactor:` do not release unless the commit has a `BREAKING CHANGE:` footer, which cuts a major. Pick the prefix deliberately and never add a `BREAKING CHANGE:` footer to a non-breaking change. Write your change under `## [Unreleased]` in `CHANGELOG.md`; never hand-edit released sections or version fields (semantic-release writes those).
 - **No customer names** in code, tests, fixtures, commits or PR text. Use neutral placeholders.
 - **New or renamed tools also need entries in the Conduit repo**: `src/proxy/result-cache.ts` and `tests/mcp/manifests/container-tools.json` (neither lives here). Say so in the PR body so the Conduit follow-up is not lost.
-- **Verify before reporting done.** Run all of these and paste the output; fix the code, not the tests:
+- **Verify before reporting done.** Run all of these and paste the output. When a test fails, fix the code; change a test only when it encodes behavior the PR intentionally changes, and never weaken a valid assertion or drop coverage to get green:
   - `npm run lint`
+  - `node scripts/lint-destructive-warnings.mjs src` (a separate CI step)
   - `npm run build` (also runs as `pretest`)
   - `npm run test:coverage` (or `npm test`)
 

@@ -31,12 +31,13 @@ Run every review as three tagged passes. Prefix each finding with its pass:
   Anthropic's API rejects those shapes.
 - Generated files, lockfiles and build output: `src/generated/`,
   `package-lock.json`, `dist/`.
-- `CHANGELOG.md` and version edits (`package.json`, `manifest.json`,
-  `server.json`). semantic-release owns them (`.releaserc.json` runs
-  commit-analyzer, changelog and npm version plugins); do not ask for manual
-  entries or bumps.
+- Version edits (`package.json`, `manifest.json`, `server.json`) and released
+  sections of `CHANGELOG.md`. semantic-release owns them (`.releaserc.json`
+  runs commit-analyzer, changelog and npm version plugins); do not ask for
+  manual bumps. PRs do add their own entry under `## [Unreleased]`.
 - Anything CI already enforces: lint (`npm run lint`), build/typecheck
-  (`npm run build`), tests (`npm run test:coverage`) — see
+  (`npm run build`), tests (`npm run test:coverage`), destructive-warning lint
+  (`node scripts/lint-destructive-warnings.mjs src`) — see
   `.github/workflows/test.yml`.
 
 ## Repo-specific must-checks
