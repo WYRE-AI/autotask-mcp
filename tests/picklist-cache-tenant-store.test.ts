@@ -2,6 +2,7 @@
 // same credentials (gateway mode builds a handler per request), and never
 // across different credentials, API URLs or impersonated resources.
 
+import { createHash } from 'node:crypto';
 import { PicklistCache, _resetSharedPicklistStore, FieldInfo } from '../src/services/picklist.cache';
 import { AutotaskRateLimitError } from '../src/services/autotask-http';
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
@@ -42,6 +43,27 @@ describe('AutotaskService.getPicklistStoreKey', () => {
     expect(key({ ...base, secret: 'wrong' })).not.toBe(k);
     expect(key({ ...base, integrationCode: 'OTHER' })).not.toBe(k);
     expect(key({ ...base, apiUrl: 'https://attacker.example' })).not.toBe(k);
+  });
+
+  it('differs when only the username differs', () => {
+    const customer = { ...base, apiUrl: 'https://api.example.com' };
+    expect(key({ ...customer, username: 'other@example.com' })).not.toBe(key(customer));
+  });
+
+  it('contains no raw credentials and differs from the legacy SHA-256 digest', () => {
+    const apiUrl = 'https://api.example.com';
+    const { username, secret, integrationCode } = base;
+    const storeKey = key({ ...base, apiUrl });
+    const legacyDigest = createHash('sha256')
+      .update([username.toLowerCase(), secret, integrationCode, apiUrl].join('\u0000'))
+      .digest('hex');
+
+    expect(storeKey).toMatch(/^[a-f0-9]{64}$/);
+    expect(storeKey).not.toContain(username);
+    expect(storeKey).not.toContain(username.toLowerCase());
+    expect(storeKey).not.toContain(integrationCode);
+    expect(storeKey).not.toContain(secret);
+    expect(storeKey).not.toBe(legacyDigest);
   });
 
   it('gives an impersonated resource its own key', () => {
@@ -396,6 +418,15 @@ describe('AutotaskToolHandler', () => {
     const wrong = service({ ...creds, secret: 'guess' }, 'Fetched');
     expect(labelOf(await cacheOf(wrong).getFields('Tickets'))).toBe('Fetched');
     expect(wrong.getFieldInfo).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches field info for a different username with the same integration code and secret', async () => {
+    const customer = { ...creds, apiUrl: 'https://api.example.com' };
+    const first = service(customer);
+    expect(labelOf(await cacheOf(first).getFields('Tickets'))).toBe('New');
+    const second = service({ ...customer, username: 'other@example.com' }, 'Fetched');
+    expect(labelOf(await cacheOf(second).getFields('Tickets'))).toBe('Fetched');
+    expect(second.getFieldInfo).toHaveBeenCalledTimes(1);
   });
 
   it('gives an impersonated handler its own entries', async () => {

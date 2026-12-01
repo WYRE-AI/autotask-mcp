@@ -119,7 +119,7 @@ interface CachedFields {
  *
  * A hit returns data without calling Autotask, so the key has to prove the
  * caller holds the same credentials that loaded it, not just name the same
- * tenant: it is a hash of username, secret, integration code and API URL, and
+ * tenant: it is an HMAC of username, secret, integration code and API URL, and
  * an impersonated resource gets its own key because Autotask narrows its
  * view. Only successful loads are stored, so credentials Autotask rejects
  * never create an entry. Least recently used entries are evicted past

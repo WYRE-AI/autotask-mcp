@@ -6,7 +6,7 @@
 // silently drops filters), so we now bypass it entirely. Zero new runtime
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
-import { createHash } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolveAutotaskApiUrl } from '../utils/config';
 import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
 import {
@@ -60,6 +60,8 @@ import {
 import { McpServerConfig } from '../types/mcp';
 import { Logger } from '../utils/logger';
 import { FieldInfo, PicklistValue } from './picklist.cache';
+
+const PICKLIST_HMAC_KEY = randomBytes(32);
 
 /**
  * Default "match all" filter required by Autotask for unconstrained queries.
@@ -156,17 +158,20 @@ export class AutotaskService {
   }
 
   /**
-   * Key for caches that return data without calling Autotask (see
-   * PicklistCache): a fingerprint of the full credential set and API URL, so a
-   * hit requires the same credentials that loaded the data, plus the
-   * impersonated resource, whose view Autotask narrows. Null when credentials
-   * aren't configured.
+   * Identifies one customer credential set for PicklistCache: username,
+   * integration code and API URL, proven by the secret. The key contains no
+   * raw credential. The random per-process HMAC key prevents recomputing the
+   * cache key or testing secret guesses outside the process. Impersonated
+   * resources get separate keys. Returns null when credentials are incomplete.
    */
   getPicklistStoreKey(): string | null {
     const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
     if (!username || !secret || !integrationCode) return null;
-    const fingerprint = createHash('sha256')
-      .update([username.toLowerCase(), secret, integrationCode, apiUrl ?? ''].join('\u0000'))
+    const credential = [username.toLowerCase(), integrationCode, apiUrl ?? '', secret]
+      .map((field) => `${field.length}:${field}`)
+      .join('');
+    const fingerprint = createHmac('sha256', PICKLIST_HMAC_KEY)
+      .update(credential, 'utf16le')
       .digest('hex');
     return impersonationResourceId === undefined ? fingerprint : `${fingerprint}#as:${impersonationResourceId}`;
   }
