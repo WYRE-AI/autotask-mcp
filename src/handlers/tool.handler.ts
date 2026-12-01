@@ -1974,7 +1974,7 @@ export class AutotaskToolHandler {
           // Belt-and-suspenders for LLM clients that don't parse error_type.
           instruction: PICKLIST_LOOKUP_TOOLS.has(name)
             ? `Wait ${error.retryAfterSeconds} seconds (retry_after_seconds), then retry this call once.`
-            : 'Do not retry this call. Ask the user to narrow the query (e.g. filter by date range, company, or ticket ID) before issuing another Autotask request.',
+            : 'Do not retry this call immediately or in a loop. Wait at least retry_after_seconds before trying again, and ask the user whether to narrow the query (e.g. filter by date range, company, or ticket ID).',
         });
       }
       return errorToolResult({

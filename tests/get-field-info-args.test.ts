@@ -165,6 +165,7 @@ describe('rate limit guidance for company search', () => {
     const body = JSON.parse(res.content[0].text);
     expect(body.error_type).toBe('rate_limited');
     expect(body.retry_after_seconds).toBe(30);
-    expect(body.instruction).toContain('Do not retry this call. Ask the user to narrow the query');
+    expect(body.instruction).toMatch(/narrow the query/);
+    expect(body.instruction).not.toMatch(/retry this call once/);
   });
 });
