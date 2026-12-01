@@ -512,7 +512,14 @@ export class AutotaskMcpServer {
     // default stateless fallback ('stateless') — a fresh factory-built server
     // per request, exactly the per-request stateless idiom this server has
     // always used. Legacy GET/DELETE session operations answer 405 by design.
-    this.mcpHandler = createMcpHandler(this.requestFactory({ trustActingUserEmail: Boolean(s2sSecret) }), {
+    // Per-request identity headers are honored only behind a verified
+    // X-Gateway-S2S. Without it (unauthenticated-http, insecure-dev) a client
+    // could pick another resource's attribution, so keep the env-configured
+    // impersonation ID and ignore X-Impersonation-Resource-Id.
+    this.mcpHandler = createMcpHandler(this.requestFactory({
+      trustActingUserEmail: Boolean(s2sSecret),
+      allowEnvImpersonationHeader: Boolean(s2sSecret),
+    }), {
       legacy: 'stateless',
       onerror: (error) => this.logger.error('MCP handler error:', error),
     });
