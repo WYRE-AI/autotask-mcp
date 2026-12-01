@@ -58,17 +58,21 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   // Company tools
   {
     name: 'autotask_search_companies',
-    description: 'Search companies by name or status. Max 200/page.',
+    description: 'Search companies by name, status or classification. Each result includes companyType and classification (picklist IDs; resolve names with autotask_get_field_info for entity Companies). Max 200/page.',
     inputSchema: {
       type: 'object',
       properties: {
         searchTerm: {
           type: 'string',
-          
+
         },
         isActive: {
           type: 'boolean',
-          
+
+        },
+        classification: {
+          type: 'number',
+          description: 'Only companies with this classification picklist ID (see autotask_get_field_info, entity Companies, field classification)'
         },
         page: {
           type: 'number',
@@ -84,6 +88,22 @@ export const TOOL_DEFINITIONS: McpTool[] = [
       },
       required: []
     }
+  },
+  {
+    name: 'autotask_get_company',
+    description: 'Get one company by ID with all fields (classification, type, owner, address, UDFs) and picklist labels. Use autotask_search_companies to find the ID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        companyID: {
+          type: 'number',
+          description: 'Company ID (0 is the root company)',
+          minimum: 0
+        }
+      },
+      required: ['companyID']
+    },
+    annotations: { readOnlyHint: true }
   },
   {
     name: 'autotask_create_company',
@@ -3431,7 +3451,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   companies: {
     description: 'Search, create, and update companies',
-    tools: ['autotask_search_companies', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration']
+    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration']
   },
   contacts: {
     description: 'Search and create contacts',
