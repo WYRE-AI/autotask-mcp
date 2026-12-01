@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Security
+
+- The Resolution append in `autotask_create_time_entry` now requires a verified acting-user identity before creating the time entry. A denied impersonated ticket edit leaves the time entry intact and reports that the Resolution update was rejected. The append never retries as the API user.
+
 ### Documentation
 
 - **Impersonation docs** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). The README's acting-user section now has:

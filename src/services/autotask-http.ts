@@ -116,6 +116,18 @@ export function rawRequestPathShape(path: string): string {
  */
 export const AUTOTASK_MAX_PAGE_SIZE = 500;
 
+export class CallerEditPermissionError extends Error {
+  constructor(
+    public readonly code: 'caller_identity_unverified' | 'ticket_edit_denied',
+    message: string,
+    public readonly status?: number,
+    public readonly ticketId?: number,
+  ) {
+    super(message);
+    this.name = 'CallerEditPermissionError';
+  }
+}
+
 /**
  * Thrown when Autotask returns 429 (per-integration API threshold exceeded).
  * Carries `retryAfterSeconds` parsed from the `Retry-After` header (RFC 7231
@@ -517,6 +529,30 @@ export class AutotaskHttpClient {
     return resourceId === undefined ? undefined : { resourceId, source: 'email' };
   }
 
+  private callerIdentityForWrite(
+    method: string,
+    path: string,
+    impersonation: Impersonation | undefined,
+    ticketId?: number,
+  ): { mode: 'explicit' | 'acting-user' | 'api-user'; resourceId?: number } {
+    if (impersonation?.source === 'explicit') {
+      return { mode: 'explicit', resourceId: impersonation.resourceId };
+    }
+    if (!this.actingUserEmail) return { mode: 'api-user' };
+    if (!impersonation || isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path))) {
+      throw new CallerEditPermissionError('caller_identity_unverified', 'The acting Autotask resource could not be verified for this write.', undefined, ticketId);
+    }
+    return { mode: 'acting-user', resourceId: impersonation.resourceId };
+  }
+
+  async assertCallerIdentityForWrite(
+    method: string,
+    path: string,
+  ): Promise<{ mode: 'explicit' | 'acting-user' | 'api-user'; resourceId?: number }> {
+    const impersonation = await this.impersonationFor(method, path);
+    return this.callerIdentityForWrite(method, path, impersonation);
+  }
+
   private async baseUrl(signal?: AbortSignal): Promise<string> {
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
     const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger, fetch, { signal });
@@ -556,7 +592,14 @@ export class AutotaskHttpClient {
    * through `send()` and do not acquire a second slot — re-entering
    * `request()` here would deadlock when every slot is already taken.
    */
-  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false, signal?: AbortSignal): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: any,
+    isZoneRetry = false,
+    signal?: AbortSignal,
+    requireCallerIdentity = false,
+  ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
     if (signal?.aborted) throw abortError(method, path);
     // Fail before taking a slot when this tenant is already in an hourly
@@ -565,19 +608,23 @@ export class AutotaskHttpClient {
     // Resolved before taking a slot: an email lookup is itself a request and
     // must not wait behind the slot this call would be holding.
     let impersonation = await this.impersonationFor(method, path);
+    const ticketId = requireCallerIdentity && /^\/Tickets(?:\/|$)/i.test(path) ? body?.id : undefined;
+    if (requireCallerIdentity) this.callerIdentityForWrite(method, path, impersonation, ticketId);
     const release = await acquireTenantSlot(cooldownKey, signal, () => abortError(method, path));
     try {
       // A sibling call may have armed the cooldown while we waited.
       assertNotCoolingDown(cooldownKey);
       // A sibling write may have rejected email-derived impersonation while
       // this call waited for a slot. Explicit IDs remain strict.
-      if (
+      if (requireCallerIdentity) {
+        this.callerIdentityForWrite(method, path, impersonation, ticketId);
+      } else if (
         impersonation?.source === 'email' && this.actingUserEmail &&
         isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path))
       ) {
         impersonation = undefined;
       }
-      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal });
+      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal, requireCallerIdentity, ticketId });
     } finally {
       release();
     }
@@ -587,7 +634,14 @@ export class AutotaskHttpClient {
     method: string,
     path: string,
     body: any,
-    opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
+    opts: {
+      isZoneRetry: boolean;
+      threadRetries: number;
+      impersonation?: Impersonation | undefined;
+      signal?: AbortSignal | undefined;
+      requireCallerIdentity?: boolean;
+      ticketId?: number | undefined;
+    },
   ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
     const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
@@ -625,6 +679,12 @@ export class AutotaskHttpClient {
     if (opts.signal?.aborted) throw abortError(method, path);
 
     if (!response.ok) {
+      if (opts.requireCallerIdentity && opts.impersonation?.source === 'email' &&
+          classifyImpersonationRejection(response.status, text)) {
+        throw new CallerEditPermissionError(
+          'ticket_edit_denied', errorDetail(text), response.status, opts.ticketId,
+        );
+      }
       // A 401 against a relative (zone-resolved) path — as opposed to an
       // absolute pageDetails.nextPageUrl, which is already baked to a host
       // we can't safely rewrite — most often means our cached zone URL is
@@ -929,16 +989,16 @@ export class AutotaskHttpClient {
     entity: string,
     id: number,
     body: Record<string, any>,
-    { putFallback = true }: { putFallback?: boolean } = {}
+    { putFallback = true, requireCallerIdentity = false }: { putFallback?: boolean; requireCallerIdentity?: boolean } = {}
   ): Promise<void> {
     try {
-      await this.request<void>('PATCH', `/${entity}`, { ...body, id });
+      await this.request<void>('PATCH', `/${entity}`, { ...body, id }, false, undefined, requireCallerIdentity);
     } catch (err) {
-      if (putFallback && (err as { status?: number })?.status === 404) {
+      if (putFallback && !(err instanceof CallerEditPermissionError) && (err as { status?: number })?.status === 404) {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id });
+        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id }, false, undefined, requireCallerIdentity);
         return;
       }
       throw err;
