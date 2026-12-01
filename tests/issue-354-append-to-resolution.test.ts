@@ -12,6 +12,7 @@ jest.mock('autotask-node', () => ({
 import { TOOL_DEFINITIONS } from '../src/handlers/tool.definitions';
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
 import { AutotaskService } from '../src/services/autotask.service';
+import { AutotaskRateLimitError } from '../src/services/autotask-http';
 import { Logger } from '../src/utils/logger';
 import type { McpServerConfig } from '../src/types/mcp';
 import { _resetZoneUrlCache } from '../src/utils/config';
@@ -225,6 +226,9 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false });
     expect(data.warning).toMatch(/do NOT create it again/);
     expect(data.warning).toMatch(/32000-character limit/);
+    // The recovery must fit the limit, not resubmit the same over-limit value.
+    expect(data.warning).toMatch(/at most 32000 characters/);
+    expect(data.warning).not.toMatch(/existing text \+/);
   });
 
   test('PATCH failure: partial success with the time entry id, vendor status, and manual recovery steps', async () => {
@@ -262,6 +266,73 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(routes(fetchMock)).not.toContain('POST /TimeEntries');
   });
 
+  test('taskID 0 is rejected before the preflight GET', async () => {
+    const fetchMock = mockApi();
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs, taskID: 0 });
+    expect(result.isError).toBe(true);
+    expect(payload(result).error).toMatch(/appendToResolution only applies to ticket time entries/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('a rate-limited preflight read keeps the typed rate_limited result', async () => {
+    const fetchMock = mockApi();
+    jest.spyOn(AutotaskService.prototype, 'getTicketWithStatus')
+      .mockRejectedValue(new AutotaskRateLimitError('Autotask API threshold exceeded (HTTP 429)', 30));
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBe(true);
+    const body = payload(result);
+    expect(body.error_type).toBe('rate_limited');
+    expect(body.retry_after_seconds).toBe(30);
+    expect(body.error).not.toMatch(/safe to retry/);
+    expect(routes(fetchMock)).not.toContain('POST /TimeEntries');
+  });
+
+  test('pre-create HTTP 404 keeps the status; an empty response is not called a 404', async () => {
+    mockApi({ ticketGets: [{ status: 404, body: { errors: ['not found'] } }] });
+    const r404 = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(r404.isError).toBe(true);
+    expect(payload(r404).error).toMatch(/not found \(HTTP 404\).*NOT created/);
+
+    jest.restoreAllMocks();
+    _resetZoneUrlCache();
+    mockApi({ ticketGets: [{ status: 204 }] }); // no body, no 404
+    const empty = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(payload(empty).error).toMatch(/came back empty/);
+    expect(payload(empty).error).not.toMatch(/404/);
+  });
+
+  test('post-create HTTP 404 on the re-read: partial success that names HTTP 404', async () => {
+    const fetchMock = mockApi({ ticketGets: [ticketWith('A'), { status: 404, body: {} }] });
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBeFalsy();
+    expect(routes(fetchMock)).not.toContain('PATCH /Tickets');
+    expect(payload(result).data.warning).toMatch(/not found \(HTTP 404\)/);
+  });
+
+  test('PATCH 4xx is reported as NOT updated', async () => {
+    mockApi({ ticketGets: [ticketWith('A')], patch: { status: 400, body: { errors: ['bad'] } } });
+    const data = payload(await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs })).data;
+    expect(data.resolutionAppended).toBe(false);
+    expect(data.resolutionWriteUnconfirmed).toBeUndefined();
+    expect(data.warning).toMatch(/was NOT updated/);
+  });
+
+  test('PATCH network error: write marked unconfirmed, append only if missing', async () => {
+    const fetchMock = mockApi({ ticketGets: [ticketWith('A')] });
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((async (url: string, init: RequestInit) => {
+      if (init.method === 'PATCH') throw new TypeError('fetch failed: socket hang up');
+      return base(url, init);
+    }) as any);
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBeFalsy();
+    const data = payload(result).data;
+    expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false, resolutionWriteUnconfirmed: true });
+    expect(data.warning).toMatch(/could not be confirmed/);
+    expect(data.warning).toMatch(/only if the summaryNotes are missing/);
+    expect(data.warning).not.toMatch(/was NOT updated/);
+  });
+
   test.each([[''], ['   \n']])('empty/whitespace summaryNotes %j: creates entry, skips append', async (notes) => {
     const fetchMock = mockApi();
     const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: notes });
@@ -275,7 +346,7 @@ describe('autotask_create_time_entry appendToResolution', () => {
 });
 
 /** Stateful ticket 100/101: GET returns the latest PATCHed/PUT value, every call is async-delayed. */
-function mockStatefulApi(opts: { patchStatus?: (n: number, id: number) => number; putStatus?: number } = {}) {
+function mockStatefulApi(opts: { patchStatus?: (n: number, id: number) => number; putStatus?: number; patchGate?: (id: number) => Promise<void> } = {}) {
   const state: Record<number, string> = { 100: 'A', 101: 'Z' };
   const sent: Array<{ route: string; body?: any }> = [];
   let patches = 0;
@@ -290,6 +361,7 @@ function mockStatefulApi(opts: { patchStatus?: (n: number, id: number) => number
     if (get) return res({ body: { item: { id: Number(get[1]), resolution: state[Number(get[1])] } } });
     if (route === 'POST /TimeEntries') return res({ body: { itemId: 4242 } });
     if (route === 'PATCH /Tickets') {
+      if (opts.patchGate) await opts.patchGate(body.id);
       const status = opts.patchStatus?.(++patches, body.id) ?? 200;
       if (status === 200) state[body.id] = body.resolution;
       return res({ status, body: { itemId: body.id } });
@@ -365,14 +437,63 @@ describe('serialized appends and PATCH-only write (issue #354 review)', () => {
     expect(state[100]).toBe('A\r\n\r\nB2\r\n\r\nB3');
   });
 
-  test('different tickets do not serialize', async () => {
-    const { state } = mockStatefulApi();
+  /** A gate that holds ticket `held`'s PATCH until released, and records PATCH arrivals. */
+  function holdPatch(held: number) {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const arrived: number[] = [];
+    const waiters: Array<{ id: number; resolve: () => void }> = [];
+    const patchGate = async (id: number) => {
+      arrived.push(id);
+      waiters.filter((w) => w.id === id).forEach((w) => w.resolve());
+      if (id === held) await gate;
+    };
+    const arrival = (id: number) => arrived.includes(id)
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => waiters.push({ id, resolve }));
+    return { patchGate, release, arrived, arrival };
+  }
+
+  test('different tickets do not serialize: ticket 101 proceeds while 100 holds its lock', async () => {
+    const g = holdPatch(100);
+    const { state } = mockStatefulApi({ patchGate: g.patchGate });
     const h = makeHandler();
-    await Promise.all([
-      h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B1' }),
-      h.callTool('autotask_create_time_entry', { ...baseArgs, ticketID: 101, summaryNotes: 'B2' }),
-    ]);
+    const p100 = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B1' });
+    await g.arrival(100); // ticket 100 now holds its lock, paused inside the PATCH
+    const p101 = h.callTool('autotask_create_time_entry', { ...baseArgs, ticketID: 101, summaryNotes: 'B2' });
+    await g.arrival(101); // would never resolve with a global lock
+    expect(g.arrived).toEqual([100, 101]);
+    expect(state[100]).toBe('A'); // 100 still held
+    g.release();
+    await Promise.all([p100, p101]);
     expect(state[100]).toBe('A\r\n\r\nB1');
     expect(state[101]).toBe('Z\r\n\r\nB2');
+  });
+
+  test('autotask_update_ticket with resolution waits for an in-flight append on that ticket', async () => {
+    const g = holdPatch(100);
+    const { state, sent } = mockStatefulApi({ patchGate: g.patchGate });
+    const h = makeHandler();
+    const append = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B' });
+    await g.arrival(100);
+    const replace = h.callTool('autotask_update_ticket', { ticketId: 100, resolution: 'R' });
+    await new Promise((r) => setTimeout(r, 30));
+    // The replacement has not reached Autotask while the append holds the lock.
+    expect(sent.filter((r) => r.route === 'PATCH /Tickets').map((r) => r.body.resolution)).toEqual(['A\r\n\r\nB']);
+    g.release();
+    await Promise.all([append, replace]);
+    expect(state[100]).toBe('R'); // sequential order append -> replace, nothing erased
+  });
+
+  test('autotask_update_ticket without resolution does not wait for the lock', async () => {
+    const g = holdPatch(100);
+    const { sent } = mockStatefulApi({ patchGate: async (id) => { if (sent.filter((r) => r.route === 'PATCH /Tickets').length === 1) await g.patchGate(id); } });
+    const h = makeHandler();
+    const append = h.callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: 'B' });
+    await g.arrival(100);
+    const status = await h.callTool('autotask_update_ticket', { ticketId: 100, status: 5 });
+    expect(status.isError).toBeFalsy();
+    g.release();
+    await append;
   });
 });

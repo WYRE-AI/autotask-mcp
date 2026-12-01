@@ -440,6 +440,16 @@ export class AutotaskService {
     }
   }
 
+  /**
+   * Full ticket read that keeps the vendor status when there is no ticket:
+   * `status: 404` only for a real HTTP 404, undefined when the response
+   * simply carried no ticket.
+   */
+  async getTicketWithStatus(id: number): Promise<{ ticket: AutotaskTicket | null; status?: number }> {
+    const http = await this.ensureClient();
+    return http.getWithStatus<AutotaskTicket>('Tickets', id);
+  }
+
   async searchTickets(options: AutotaskQueryOptionsExtended = {}): Promise<AutotaskTicket[]> {
     const http = await this.ensureClient();
     try {
@@ -574,7 +584,8 @@ export class AutotaskService {
   async updateTicket(id: number, updates: Partial<AutotaskTicket>, options: { putFallback?: boolean } = {}): Promise<void> {
     const http = await this.ensureClient();
     try {
-      this.logger.debug(`Updating ticket ${id}:`, updates);
+      // Field names only: values (e.g. a Resolution) can carry customer PII.
+      this.logger.debug(`Updating ticket ${id}:`, { fields: Object.keys(updates ?? {}) });
       await http.update('Tickets', id, updates as Record<string, any>, options);
       this.logger.info(`Ticket ${id} updated successfully`);
     } catch (error) {

@@ -138,6 +138,24 @@ async function withResolutionLock<T>(key: string, fn: () => Promise<T>): Promise
   }
 }
 
+/**
+ * True when a failed write is known not to have been applied: a typed
+ * rate-limit error (thread-limit 429 or local cooldown, both rejected before
+ * Autotask processed anything) or any 4xx answer. Network errors, timeouts
+ * and 5xx answers leave the write state unknown.
+ */
+function writeDefinitelyRejected(error: unknown): boolean {
+  if (error instanceof AutotaskRateLimitError) return true;
+  const status = (error as { status?: number })?.status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+}
+
+function notFoundDetail(ticketId: number, status?: number): string {
+  return status === 404
+    ? `ticket ${ticketId} was not found (HTTP 404)`
+    : `ticket ${ticketId} came back empty (no ticket in the response)`;
+}
+
 function describeFailure(error: unknown): string {
   const status = (error as { status?: number })?.status;
   const msg = error instanceof Error ? error.message : String(error);
@@ -1155,7 +1173,13 @@ export class AutotaskToolHandler {
         const { ticketId, ...rest } = a;
         const payload = buildTicketPayload(rest);
         await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
-        await s.updateTicket(ticketId, payload);
+        if (payload.resolution !== undefined) {
+          // Same per-ticket lock as appendToResolution, so a replacement can't
+          // land between an append's reread and its PATCH and be erased.
+          await withResolutionLock(`${s.getTenantKey() ?? ''}:${ticketId}`, () => s.updateTicket(ticketId, payload));
+        } else {
+          await s.updateTicket(ticketId, payload);
+        }
         return { result: ticketId, message: `Successfully updated ticket ${ticketId}` };
       }],
       // Ticket Charges
@@ -1259,7 +1283,7 @@ export class AutotaskToolHandler {
         }
         const appendToResolution = a.appendToResolution === true;
         delete a.appendToResolution;
-        if (appendToResolution && (!a.ticketID || a.taskID)) {
+        if (appendToResolution && (!a.ticketID || (a.taskID !== undefined && a.taskID !== null))) {
           throw new Error('appendToResolution only applies to ticket time entries: provide ticketID and omit taskID. It is not supported for task time entries or Regular Time. Nothing was created.');
         }
         // If no resource specified at all, prompt the user
@@ -1933,12 +1957,18 @@ export class AutotaskToolHandler {
 
     if (hasNotes) {
       let before: { resolution?: string | null } | null;
+      let beforeStatus: number | undefined;
       try {
-        before = await s.getTicket(ticketId, true);
+        ({ ticket: before, status: beforeStatus } = await s.getTicketWithStatus(ticketId));
       } catch (error) {
-        throw new Error(`Could not read ticket ${ticketId} to check the Resolution limit (${describeFailure(error)}). The time entry was NOT created; it is safe to retry.`, { cause: error });
+        // Keep the typed error so the caller gets rate_limited + retry_after_seconds.
+        if (error instanceof AutotaskRateLimitError) throw error;
+        throw new Error(`Could not read ticket ${ticketId} to check the Resolution limit (${describeFailure(error)}). The time entry was NOT created.`, { cause: error });
       }
-      if (!before) throw new Error(`Ticket ${ticketId} not found. The time entry was NOT created.`);
+      if (!before) {
+        const detail = notFoundDetail(ticketId, beforeStatus);
+        throw new Error(`${detail.charAt(0).toUpperCase()}${detail.slice(1)}. The time entry was NOT created.`);
+      }
       const current = before.resolution ?? '';
       const next = joinResolution(current, notes);
       if (next.length > RESOLUTION_MAX_LENGTH) {
@@ -1956,38 +1986,58 @@ export class AutotaskToolHandler {
       };
     }
 
-    const partial = (reason: string) => ({
-      result: {
-        timeEntryId: id,
-        timeEntryCreated: true,
-        resolutionAppended: false,
-        warning: `PARTIAL SUCCESS: time entry ${id} WAS created — do NOT create it again or retry this call. The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, read the current Resolution with autotask_get_ticket_details (fullDetails: true) and call autotask_update_ticket with ticketId ${ticketId} and resolution set to the existing text + "\\r\\n\\r\\n" + the summaryNotes (omit the separator if it was empty).`,
-      },
-      message: `${created}. WARNING: Resolution NOT updated (${reason}).`,
-    });
+    const dontRecreate = `PARTIAL SUCCESS: time entry ${id} WAS created — do NOT create it again or retry this call.`;
+    const appendCall = `call autotask_update_ticket with ticketId ${ticketId} and resolution set to the existing text + "\\r\\n\\r\\n" + the summaryNotes (omit the separator if it was empty)`;
+    const howToAppend = `read the current Resolution with autotask_get_ticket_details (fullDetails: true) and ${appendCall}`;
+    type PartialKind = 'not-applied' | 'over-limit' | 'unconfirmed';
+    const partial = (reason: string, kind: PartialKind = 'not-applied') => {
+      const warning =
+        kind === 'unconfirmed'
+          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved. Read the current Resolution with autotask_get_ticket_details (fullDetails: true); only if the summaryNotes are missing, ${appendCall}.`
+          : kind === 'over-limit'
+            ? `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, shorten the text to add or edit the current Resolution so the combined value is at most ${RESOLUTION_MAX_LENGTH} characters, then call autotask_update_ticket with ticketId ${ticketId} and that resolution.`
+            : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${howToAppend}.`;
+      return {
+        result: {
+          timeEntryId: id,
+          timeEntryCreated: true,
+          resolutionAppended: false,
+          ...(kind === 'unconfirmed' && { resolutionWriteUnconfirmed: true }),
+          warning,
+        },
+        message: kind === 'unconfirmed'
+          ? `${created}. WARNING: Resolution update could not be confirmed (${reason}).`
+          : `${created}. WARNING: Resolution NOT updated (${reason}).`,
+      };
+    };
 
     // Serialized per tenant+ticket within this process only: the reread and the
     // PATCH must not interleave with another append on the same ticket.
     const lockKey = `${s.getTenantKey() ?? ''}:${ticketId}`;
     const outcome = await withResolutionLock(lockKey, async () => {
       let fresh: { resolution?: string | null } | null;
+      let freshStatus: number | undefined;
       try {
         // Fresh read right before the write keeps the lost-update window small.
-        fresh = await s.getTicket(ticketId, true);
+        ({ ticket: fresh, status: freshStatus } = await s.getTicketWithStatus(ticketId));
       } catch (error) {
         return { failure: partial(`re-reading the ticket failed: ${describeFailure(error)}`) };
       }
-      if (!fresh) return { failure: partial(`ticket ${ticketId} could not be re-read (not found)`) };
+      if (!fresh) return { failure: partial(`it could not be re-read: ${notFoundDetail(ticketId, freshStatus)}`) };
       const current = fresh.resolution ?? '';
       const next = joinResolution(current, notes);
       if (next.length > RESOLUTION_MAX_LENGTH) {
-        return { failure: partial(`the Resolution changed since the check and appending would now exceed the ${RESOLUTION_MAX_LENGTH}-character limit (current length ${current.length}, added ${next.length - current.length}); nothing was truncated`) };
+        return { failure: partial(`the Resolution changed since the check and appending would now exceed the ${RESOLUTION_MAX_LENGTH}-character limit (current length ${current.length}, added ${next.length - current.length}); nothing was truncated`, 'over-limit') };
       }
       try {
         // A PUT fallback with only { id, resolution } could replace the whole ticket.
         await s.updateTicket(ticketId, { resolution: next }, { putFallback: false });
       } catch (error) {
-        return { failure: partial(`updating the ticket failed: ${describeFailure(error)}`) };
+        return {
+          failure: writeDefinitelyRejected(error)
+            ? partial(`updating the ticket failed: ${describeFailure(error)}`)
+            : partial(`updating the ticket failed without a definite answer: ${describeFailure(error)}`, 'unconfirmed'),
+        };
       }
       return { next };
     });
