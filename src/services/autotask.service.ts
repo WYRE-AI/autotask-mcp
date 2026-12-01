@@ -368,10 +368,32 @@ export class AutotaskService {
   }
 
   async createContact(contact: Partial<AutotaskContact>): Promise<number> {
+    // Contacts are created through their parent company:
+    // POST /Companies/{companyID}/Contacts. The collection-level POST /Contacts
+    // is not a create route (Autotask answers with an IIS HTML 404), and
+    // companyID is read-only on the Contact entity itself. Validate the parent
+    // id before any network call, because the tool layer does not enforce the
+    // schema's `required` list. Only numbers and non-blank numeric strings are
+    // accepted: Number() turns null, '', '   ', false and [] into 0, the root
+    // company. An explicit 0 is still allowed.
+    const rawCompanyID = contact.companyID as unknown;
+    const companyID =
+      typeof rawCompanyID === 'number' || (typeof rawCompanyID === 'string' && rawCompanyID.trim() !== '')
+        ? Number(rawCompanyID)
+        : NaN;
+    if (!Number.isInteger(companyID) || companyID < 0) {
+      throw new Error('Cannot create contact: companyID is required and must be a non-negative integer');
+    }
+    // isActive is a required integer field on Contacts. Default new contacts to
+    // active, and accept a boolean from callers as well as Autotask's 0/1.
+    const raw = contact.isActive as unknown;
+    const isActive = raw === undefined || raw === null ? 1 : raw === false || raw === 0 || raw === '0' ? 0 : 1;
+    const body = { ...contact, companyID, isActive };
     const http = await this.ensureClient();
     try {
-      this.logger.debug('Creating contact:', contact);
-      const id = await http.create('Contacts', contact);
+      // Log field names only: the body holds contact PII.
+      this.logger.debug('Creating contact:', { companyID, fields: Object.keys(body) });
+      const id = await http.childCreate('Companies', companyID, 'Contacts', body);
       this.logger.info(`Contact created with ID: ${id}`);
       return id;
     } catch (error) {
