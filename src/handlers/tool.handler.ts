@@ -4,7 +4,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
 import { AutotaskRateLimitError } from '../services/autotask-http.js';
-import { PicklistCache, PicklistValue } from '../services/picklist.cache.js';
+import { FieldsUnavailable, PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
 import { MappingService } from '../utils/mapping.service.js';
@@ -18,6 +18,13 @@ import { buildTicketSearchParams } from './intent-router.js';
 // only a handful of concurrent API threads per integration, so enrichment is
 // fanned out in small batches rather than all at once (see enhanceItems).
 const DEFAULT_ENHANCE_CONCURRENCY = 3;
+
+const PICKLIST_LOOKUP_TOOLS = new Set([
+  'autotask_list_queues',
+  'autotask_list_ticket_statuses',
+  'autotask_list_ticket_priorities',
+  'autotask_get_field_info',
+]);
 
 function resolveEnhanceConcurrency(raw: string | undefined): number {
   const parsed = parseInt(raw ?? '', 10);
@@ -164,9 +171,12 @@ export class AutotaskToolHandler {
     this.logger = logger;
     this.lazyLoading = lazyLoading;
     this.enhanceConcurrency = resolveEnhanceConcurrency(process.env.AUTOTASK_ENHANCE_CONCURRENCY);
+    // Shared across same-tenant handlers (see tenantPicklistStore), so gateway
+    // mode's per-request handlers stop refetching field info on every call.
     this.picklistCache = new PicklistCache(
       logger,
-      (entityType, opts) => this.autotaskService.getFieldInfo(entityType, opts)
+      (entityType, opts) => this.autotaskService.getFieldInfo(entityType, opts),
+      this.autotaskService.getPicklistStoreKey() ?? undefined
     );
   }
 
@@ -174,15 +184,13 @@ export class AutotaskToolHandler {
     if (!this.mappingService) {
       // Per-toolHandler MappingService instance. In gateway mode this
       // toolHandler is created per-request (see McpServer.buildPerRequestHandlers),
-      // so each tenant gets a MappingService bound to its own AutotaskService —
-      // company/resource caches cannot leak across tenants. The tenantKey
-      // lets same-tenant instances share warmed cache DATA across requests
-      // (keyed by credential, so isolation still holds) — without it, every
-      // request re-walked the tenant's full company list, stalling responses
-      // past the gateway timeout on large tenants.
+      // so each instance is bound to its request's AutotaskService. The same
+      // credential HMAC used by the picklist store lets matching requests
+      // share warmed company/resource names and avoid repeating the full
+      // company walk, which can exceed the gateway timeout on large tenants.
       this.mappingService = await MappingService.create(this.autotaskService, this.logger, {
         lazyLoading: this.lazyLoading,
-        tenantKey: this.autotaskService.getTenantKey() ?? undefined,
+        tenantKey: this.autotaskService.getPicklistStoreKey() ?? undefined,
       });
     }
     return this.mappingService;
@@ -263,8 +271,8 @@ export class AutotaskToolHandler {
         return labels;
       }
       if (!fields || fields.length === 0) {
-        // PicklistCache turns a vendor failure into [] and caches it forever;
-        // drop that so the next call retries instead of never labelling again.
+        // A failure rejects (handled below), so this is Autotask answering
+        // with no fields. Don't keep that for the cache TTL; the next call retries.
         this.picklistCache.clearCache('Companies');
         return labels;
       }
@@ -333,6 +341,24 @@ export class AutotaskToolHandler {
       );
       return null;
     }
+  }
+
+  /**
+   * A Tickets picklist as { id, name, isActive }, for the list_* tools. A
+   * failed load with nothing cached is an error carrying the vendor status; a
+   * stale copy after a failed refresh is returned with a note saying so.
+   */
+  private async listTicketPicklist(fieldName: string, label: string): Promise<{ result: unknown; message: string }> {
+    const { values, unavailable } = await this.picklistCache.lookupPicklistValues('Tickets', fieldName);
+    const httpStatus = unavailable?.status !== undefined ? ` (HTTP ${unavailable.status})` : '';
+    if (unavailable && values.length === 0) {
+      throw fieldsUnavailableError(`Could not load ${label} from Autotask${httpStatus}.`, unavailable);
+    }
+    const staleNote = unavailable ? ` (cached copy: refreshing from Autotask failed${httpStatus})` : '';
+    return {
+      result: values.map(v => ({ id: v.value, name: v.label, isActive: v.isActive })),
+      message: `Found ${values.length} ${label}${staleNote}`,
+    };
   }
 
   /**
@@ -1682,18 +1708,9 @@ export class AutotaskToolHandler {
         await s.deleteQuoteItem(a.quoteId, a.quoteItemId); return { result: true, message: `Quote item ${a.quoteItemId} deleted successfully` };
       }],
       // Picklist tools
-      ['autotask_list_queues', async () => {
-        const queues = await this.picklistCache.getQueues();
-        return { result: queues.map(q => ({ id: q.value, name: q.label, isActive: q.isActive })), message: `Found ${queues.length} queues` };
-      }],
-      ['autotask_list_ticket_statuses', async () => {
-        const statuses = await this.picklistCache.getTicketStatuses();
-        return { result: statuses.map(s => ({ id: s.value, name: s.label, isActive: s.isActive })), message: `Found ${statuses.length} ticket statuses` };
-      }],
-      ['autotask_list_ticket_priorities', async () => {
-        const priorities = await this.picklistCache.getTicketPriorities();
-        return { result: priorities.map(p => ({ id: p.value, name: p.label, isActive: p.isActive })), message: `Found ${priorities.length} ticket priorities` };
-      }],
+      ['autotask_list_queues', async () => this.listTicketPicklist('queueID', 'queues')],
+      ['autotask_list_ticket_statuses', async () => this.listTicketPicklist('status', 'ticket statuses')],
+      ['autotask_list_ticket_priorities', async () => this.listTicketPicklist('priority', 'ticket priorities')],
       ['autotask_get_field_info', async (a) => {
         // LLMs commonly pass `entity`/`field` instead of `entityType`/`fieldName`
         // (our own picklist error hints phrase it as "entity X and field Y"),
@@ -1713,13 +1730,24 @@ export class AutotaskToolHandler {
           'companynotes': 'CompanyNotes',
         };
         const entityType = entityAliases[rawEntityType.toLowerCase()] || rawEntityType;
-        const fields = await this.picklistCache.getFields(entityType);
+        const { fields, unavailable } = await this.picklistCache.lookupFields(entityType);
+        const httpStatus = unavailable?.status !== undefined ? ` (HTTP ${unavailable.status})` : '';
+        if (unavailable && fields.length === 0) {
+          throw fieldsUnavailableError(`Could not load field info for ${rawEntityType} from Autotask${httpStatus}.`, unavailable);
+        }
+        // A failed refresh serves the last good copy; say so rather than report a clean read.
+        const staleNote = unavailable ? ` (cached copy: refreshing from Autotask failed${httpStatus})` : '';
         if (typeof rawFieldName === 'string' && rawFieldName.length > 0) {
           const field = fields.find(f => f.name?.toLowerCase() === rawFieldName.toLowerCase());
-          return { result: field || null, message: field ? `Field info for ${rawEntityType}.${rawFieldName}` : `Field '${rawFieldName}' not found on ${rawEntityType}` };
+          if (!field && unavailable) {
+            // A null result is rewritten to a generic not-found message, which
+            // would drop the failure; the field may exist in Autotask by now.
+            throw fieldsUnavailableError(`Field '${rawFieldName}' is not in the cached field info for ${rawEntityType}, and refreshing it from Autotask failed${httpStatus}.`, unavailable);
+          }
+          return { result: field || null, message: (field ? `Field info for ${rawEntityType}.${rawFieldName}` : `Field '${rawFieldName}' not found on ${rawEntityType}`) + staleNote };
         }
         const summary = fields.map(f => ({ name: f.name, dataType: f.dataType, isRequired: f.isRequired, isPickList: f.isPickList, isQueryable: f.isQueryable, picklistValueCount: f.picklistValues?.length || 0 }));
-        return { result: summary, message: `Found ${fields.length} fields for ${rawEntityType}` };
+        return { result: summary, message: `Found ${fields.length} fields for ${rawEntityType}${staleNote}` };
       }],
 
       // Billing Items (Approve and Post workflow)
@@ -1936,7 +1964,7 @@ export class AutotaskToolHandler {
     } catch (error) {
       this.logger.error(`Tool execution failed for ${name}:`, error);
       // Surface rate-limit errors with a typed envelope so LLM clients can
-      // distinguish them from generic failures and stop retrying. Issue #91.
+      // distinguish them from generic failures and follow tool-specific retry guidance. Issue #91.
       if (error instanceof AutotaskRateLimitError) {
         return errorToolResult({
           error_type: 'rate_limited',
@@ -1944,7 +1972,9 @@ export class AutotaskToolHandler {
           retry_after_seconds: error.retryAfterSeconds,
           tool: name,
           // Belt-and-suspenders for LLM clients that don't parse error_type.
-          instruction: 'Do not retry this call immediately or in a loop. Wait at least retry_after_seconds before trying again, and ask the user whether to narrow the query (e.g. filter by date range, company, or ticket ID).',
+          instruction: PICKLIST_LOOKUP_TOOLS.has(name)
+            ? `Wait ${error.retryAfterSeconds} seconds (retry_after_seconds), then retry this call once.`
+            : 'Do not retry this call immediately or in a loop. Wait at least retry_after_seconds before trying again, and ask the user whether to narrow the query (e.g. filter by date range, company, or ticket ID).',
         });
       }
       return errorToolResult({
@@ -1953,6 +1983,19 @@ export class AutotaskToolHandler {
       });
     }
   }
+}
+
+/**
+ * The error for field info that could not be served. A 429 becomes an
+ * AutotaskRateLimitError, so callTool returns its rate_limited result with
+ * the time left before Autotask said to retry.
+ */
+function fieldsUnavailableError(message: string, unavailable: FieldsUnavailable): Error {
+  if (unavailable.rateLimitedUntil !== undefined) {
+    const seconds = Math.max(1, Math.ceil((unavailable.rateLimitedUntil - Date.now()) / 1000));
+    return new AutotaskRateLimitError(`${message} Autotask is rate limiting this integration: wait ${seconds}s before trying again.`, seconds);
+  }
+  return new Error(`${message} Try again shortly.`);
 }
 
 /** Configuration item fields surfaced on a ticket's `configurationItem`. */

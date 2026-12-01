@@ -6,6 +6,7 @@
 // silently drops filters), so we now bypass it entirely. Zero new runtime
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolveAutotaskApiUrl } from '../utils/config';
 import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
 import {
@@ -59,6 +60,14 @@ import {
 import { McpServerConfig } from '../types/mcp';
 import { Logger } from '../utils/logger';
 import { FieldInfo, PicklistValue } from './picklist.cache';
+
+let picklistHmacKey: Buffer | undefined;
+
+function picklistHmacKeyBytes(): Buffer {
+  // Workers forbid random values in global scope. Generate the key on first
+  // use and reuse it for the lifetime of this isolate or Node process.
+  return (picklistHmacKey ??= randomBytes(32));
+}
 
 /**
  * Default "match all" filter required by Autotask for unconstrained queries.
@@ -152,6 +161,25 @@ export class AutotaskService {
   getTenantKey(): string | null {
     const username = this.config.autotask.username;
     return username ? username.toLowerCase() : null;
+  }
+
+  /**
+   * Identifies one customer credential set for PicklistCache: username,
+   * integration code and API URL, proven by the secret. The key contains no
+   * raw credential. The random per-process HMAC key prevents recomputing the
+   * cache key or testing secret guesses outside the process. Impersonated
+   * resources get separate keys. Returns null when credentials are incomplete.
+   */
+  getPicklistStoreKey(): string | null {
+    const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
+    if (!username || !secret || !integrationCode) return null;
+    const credential = [username.toLowerCase(), integrationCode, apiUrl ?? '', secret]
+      .map((field) => `${field.length}:${field}`)
+      .join('');
+    const fingerprint = createHmac('sha256', picklistHmacKeyBytes())
+      .update(credential, 'utf16le')
+      .digest('hex');
+    return impersonationResourceId === undefined ? fingerprint : `${fingerprint}#as:${impersonationResourceId}`;
   }
 
   /**

@@ -62,25 +62,126 @@ describe('PicklistCache signalled loads', () => {
     expect(fn.mock.calls[0]?.[1]).toBeUndefined();
   });
 
-  it('rethrows non-abort failures for signalled loads', async () => {
+  it('rejects a signalled load that fails with nothing cached, carrying the HTTP status', async () => {
     const fn = jest.fn(async () => {
-      throw new Error('boom');
+      throw Object.assign(new Error('boom'), { status: 503 });
     });
     const cache = new PicklistCache(logger as any, fn);
-    await expect(cache.getFields('Companies', { signal: new AbortController().signal })).rejects.toThrow('boom');
+    await expect(cache.getFields('Companies', { signal: new AbortController().signal })).rejects.toMatchObject({
+      name: 'FieldsUnavailableError',
+      status: 503,
+    });
   });
 });
 
 describe('PicklistCache vendor failures', () => {
-  it('rethrows a vendor failure and does not cache an empty result', async () => {
+  // Unsignalled lookups never reject (a shared load must not), so a failure
+  // comes back as [] with the status on lookupFields, and nothing is cached.
+  it('reports a vendor failure without rejecting and does not cache an empty result', async () => {
     const vendorErr = Object.assign(new Error('HTTP 500'), { status: 500 });
     const fn = jest.fn(async (_e: string, _o?: { signal?: AbortSignal }) => {
       if (fn.mock.calls.length === 1) throw vendorErr;
       return FIELDS;
     });
-    const cache = new PicklistCache(logger as any, fn);
-    await expect(cache.getFields('Companies')).rejects.toBe(vendorErr);
-    await expect(cache.getFields('Companies')).resolves.toEqual(FIELDS);
+    const first = new PicklistCache(logger as any, fn);
+    await expect(first.lookupFields('Companies')).resolves.toEqual({ fields: [], unavailable: { status: 500 } });
+    // A fresh instance, as gateway mode builds per request, retries at once.
+    await expect(new PicklistCache(logger as any, fn).getFields('Companies')).resolves.toEqual(FIELDS);
     expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('serves the last good copy to a signalled caller when a refresh fails', async () => {
+    jest.useFakeTimers();
+    try {
+      const fn = jest.fn(async (_e: string, _o?: { signal?: AbortSignal }) => FIELDS);
+      const cache = new PicklistCache(logger as any, fn);
+      await cache.getFields('Companies');
+      jest.setSystemTime(Date.now() + 31 * 60 * 1000); // past the TTL
+      fn.mockRejectedValueOnce(Object.assign(new Error('HTTP 503'), { status: 503 }));
+      await expect(cache.getFields('Companies', { signal: new AbortController().signal })).resolves.toEqual(FIELDS);
+      expect(fn).toHaveBeenCalledTimes(2);
+      // The stale entry is marked: within the backoff it is served with the failure, without a refetch.
+      await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
+      expect(fn).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('PicklistCache own-load failure', () => {
+  it('does not mark an entry another load stored while the own load ran', async () => {
+    let failOwn!: (e: Error) => void;
+    const fn = jest.fn((_e: string, opts?: { signal?: AbortSignal }) =>
+      opts?.signal
+        ? new Promise<FieldInfo[]>((_resolve, reject) => {
+            failOwn = reject;
+          })
+        : Promise.resolve(FIELDS)
+    );
+    const cache = new PicklistCache(logger as any, fn);
+    const own = cache.lookupFields('Companies', { signal: new AbortController().signal });
+    await new Promise((r) => setTimeout(r, 5)); // a later request stores a fresh copy
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+    failOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
+    await expect(own).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+  });
+});
+
+describe('PicklistCache shared-load failure', () => {
+  it('does not mark an entry an own load stored while the shared load ran', async () => {
+    let resolveOwn!: (f: FieldInfo[]) => void;
+    let failShared!: (e: Error) => void;
+    const fn = jest.fn((_e: string, opts?: { signal?: AbortSignal }) =>
+      opts?.signal
+        ? new Promise<FieldInfo[]>((resolve) => {
+            resolveOwn = resolve;
+          })
+        : new Promise<FieldInfo[]>((_resolve, reject) => {
+            failShared = reject;
+          })
+    );
+    const cache = new PicklistCache(logger as any, fn);
+    // The own load isn't in `loading`, so the unsignalled caller starts a shared load beside it.
+    const own = cache.lookupFields('Companies', { signal: new AbortController().signal });
+    const shared = cache.lookupFields('Companies');
+    expect(fn).toHaveBeenCalledTimes(2);
+    resolveOwn(FIELDS);
+    await expect(own).resolves.toEqual({ fields: FIELDS });
+    failShared(Object.assign(new Error('HTTP 429'), { status: 429 }));
+    await shared;
+    await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+  });
+});
+
+describe('PicklistCache signalled loads with a shared store', () => {
+  it('an aborted own load leaves the shared store empty for other requests', async () => {
+    const { _resetSharedPicklistStore } = await import('../src/services/picklist.cache');
+    _resetSharedPicklistStore();
+    const fn = jest.fn((_entity: string, opts?: { signal?: AbortSignal }) => abortable(opts?.signal));
+    const controller = new AbortController();
+    const first = new PicklistCache(logger as any, fn, 'tenant-a').getFields('Companies', { signal: controller.signal });
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+
+    fn.mockImplementation(async () => FIELDS);
+    await expect(new PicklistCache(logger as any, fn, 'tenant-a').getFields('Companies')).resolves.toEqual(FIELDS);
+    expect(fn).toHaveBeenCalledTimes(2);
+    _resetSharedPicklistStore();
+  });
+
+  it('clearCache drops only its own credential set from the shared store', async () => {
+    const { _resetSharedPicklistStore } = await import('../src/services/picklist.cache');
+    _resetSharedPicklistStore();
+    const fn = jest.fn(async (_e: string, _o?: { signal?: AbortSignal }) => FIELDS);
+    await new PicklistCache(logger as any, fn, 'tenant-a').getFields('Companies');
+    await new PicklistCache(logger as any, fn, 'tenant-b').getFields('Companies');
+    new PicklistCache(logger as any, fn, 'tenant-a').clearCache();
+    await new PicklistCache(logger as any, fn, 'tenant-b').getFields('Companies');
+    expect(fn).toHaveBeenCalledTimes(2);
+    await new PicklistCache(logger as any, fn, 'tenant-a').getFields('Companies');
+    expect(fn).toHaveBeenCalledTimes(3);
+    _resetSharedPicklistStore();
   });
 });

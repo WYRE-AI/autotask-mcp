@@ -14,7 +14,11 @@
  *     (incident 2026-06-03).
  */
 
-import { MappingService, _resetTenantCacheStore } from '../src/utils/mapping.service';
+import {
+  MappingService,
+  _resetTenantCacheStore,
+  _tenantCacheStoreSize,
+} from '../src/utils/mapping.service';
 import { AutotaskService } from '../src/services/autotask.service';
 import { Logger } from '../src/utils/logger';
 
@@ -85,6 +89,56 @@ describe('per-tenant shared cache store', () => {
     // Without a key there is nothing to share — both instances walk.
     expect(svc1.listAllCompanies).toHaveBeenCalledTimes(1);
     expect(svc2.listAllCompanies).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps the store at 500 entries and evicts the least recently used tenant', async () => {
+    const svc = makeMockService();
+    const recentKey = 'recent';
+    const oldestKey = 'oldest';
+    await MappingService.create(svc, mockLogger, { tenantKey: recentKey });
+    const oldest = await MappingService.create(svc, mockLogger, { tenantKey: oldestKey });
+
+    for (let i = 0; i < 498; i++) {
+      new MappingService(svc, mockLogger, undefined, true, `tenant-${i}`);
+    }
+    new MappingService(svc, mockLogger, undefined, true, recentKey);
+    new MappingService(svc, mockLogger, undefined, true, 'overflow');
+    expect(_tenantCacheStoreSize()).toBe(500);
+
+    const nextSvc = makeMockService();
+    await MappingService.create(nextSvc, mockLogger, { tenantKey: recentKey });
+    expect(nextSvc.listAllCompanies).not.toHaveBeenCalled();
+    await MappingService.create(nextSvc, mockLogger, { tenantKey: oldestKey });
+    expect(nextSvc.listAllCompanies).toHaveBeenCalledTimes(1);
+    expect(await oldest.getCompanyName(1)).toBe('Acme Corp');
+    expect(svc.getCompany).not.toHaveBeenCalled();
+    expect(_tenantCacheStoreSize()).toBe(500);
+  });
+
+  it('drops entries idle for more than two hours and keeps recently accessed entries', async () => {
+    // Advance the store's idle clock independently of the name data's freshness clock.
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
+    const idleTtlMs = 2 * 60 * 60 * 1000;
+    try {
+      const svc = makeMockService();
+      await MappingService.create(svc, mockLogger, { tenantKey: 'idle' });
+      await MappingService.create(svc, mockLogger, { tenantKey: 'active' });
+
+      now.mockReturnValue(idleTtlMs);
+      new MappingService(svc, mockLogger, undefined, true, 'active');
+      expect(_tenantCacheStoreSize()).toBe(2);
+
+      now.mockReturnValue(idleTtlMs + 1);
+      const nextSvc = makeMockService();
+      await MappingService.create(nextSvc, mockLogger, { tenantKey: 'active' });
+      expect(nextSvc.listAllCompanies).not.toHaveBeenCalled();
+      expect(_tenantCacheStoreSize()).toBe(1);
+
+      await MappingService.create(nextSvc, mockLogger, { tenantKey: 'idle' });
+      expect(nextSvc.listAllCompanies).toHaveBeenCalledTimes(1);
+    } finally {
+      now.mockRestore();
+    }
   });
 });
 
