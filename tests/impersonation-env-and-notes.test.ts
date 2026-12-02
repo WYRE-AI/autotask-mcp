@@ -88,19 +88,25 @@ describe('requestFactory: per-request X-Impersonation-Resource-Id', () => {
   }
 
   it('env mode: header overrides the env default for that request only', () => {
-    const creds = run('env', { 'x-impersonation-resource-id': '222' });
+    const creds = run('env', { 'x-impersonation-resource-id': '222' }, { allowEnvImpersonationHeader: true });
     expect(creds).toMatchObject({ username: 'env-user@example.com', impersonationResourceId: 222 });
   });
 
   it('env mode: no header falls back to the env-configured default handlers', () => {
-    expect(run('env', {})).toBeUndefined();
+    expect(run('env', {}, { allowEnvImpersonationHeader: true })).toBeUndefined();
   });
 
   it('env mode: an invalid header is ignored with a warning rather than forwarded', () => {
     const warnLogger = new Logger('error');
     const warn = jest.spyOn(warnLogger, 'warn').mockImplementation(() => undefined);
-    expect(run('env', { 'x-impersonation-resource-id': '12abc' }, undefined, warnLogger)).toBeUndefined();
+    expect(
+      run('env', { 'x-impersonation-resource-id': '12abc' }, { allowEnvImpersonationHeader: true }, warnLogger)
+    ).toBeUndefined();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('12abc'));
+  });
+
+  it('env mode: ignores the header by default', () => {
+    expect(run('env', { 'x-impersonation-resource-id': '222' })).toBeUndefined();
   });
 
   it('env mode: the header is not honored when the transport opts out (Worker)', () => {
