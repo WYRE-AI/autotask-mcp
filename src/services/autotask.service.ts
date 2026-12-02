@@ -225,7 +225,10 @@ export class AutotaskService {
       return { items: fetched.slice((page - 1) * pageSize, targetEnd), page, pageSize };
     }
     // A check on the returned rows (the server filter is not exact): read further until the page
-    // is full of kept rows or the results end, doubling up to MAX_PAGED_RECORDS rows read.
+    // is full of kept rows or the results end, doubling up to MAX_PAGED_RECORDS rows read. The
+    // last read asks for one row past the limit: a result of exactly MAX_PAGED_RECORDS rows then
+    // comes back short and returns its (possibly empty or partial) last page, and only a result
+    // that really has more rows than the limit is refused.
     let maxRecords = targetEnd;
     for (;;) {
       const fetched = await http.query<T>(entity, filters, { maxRecords });
@@ -233,14 +236,16 @@ export class AutotaskService {
       if (kept.length >= targetEnd || fetched.length < maxRecords) {
         return { items: kept.slice((page - 1) * pageSize, targetEnd), page, pageSize };
       }
-      if (maxRecords >= MAX_PAGED_RECORDS) {
+      if (maxRecords > MAX_PAGED_RECORDS) {
         // More rows exist but the page is not full: a short page here would look like the end.
         throw new Error(
           `Reading page ${page} (pageSize ${pageSize}) needs more than ${MAX_PAGED_RECORDS} rows, the paging limit. ` +
           "Narrow the search instead (for example a shorter date range, or a resource or company filter)."
         );
       }
-      maxRecords = Math.min(maxRecords * 2, MAX_PAGED_RECORDS);
+      maxRecords = maxRecords >= MAX_PAGED_RECORDS
+        ? MAX_PAGED_RECORDS + 1
+        : Math.min(maxRecords * 2, MAX_PAGED_RECORDS);
     }
   }
 

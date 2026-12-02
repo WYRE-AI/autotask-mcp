@@ -109,6 +109,28 @@ describe('autotask_search_time_entries billable filter', () => {
       .rejects.toThrow(/paging limit/);
   });
 
+  test('exactly 10,000 rows: a short filtered last page is returned, not refused', async () => {
+    // The result ends at exactly MAX_PAGED_RECORDS rows, 9,000 of them billable. Pages past the
+    // kept rows are empty or partial last pages, as with any result that runs out.
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : (input as URL).toString();
+      const [, prefix, cursor] = url.match(/^(.*\/)TimeEntries\/query(?:\?cursor=(\d+))?$/) || [];
+      const body = JSON.parse(init!.body as string);
+      const start = cursor ? Number(cursor) : 0;
+      const n = Math.max(0, Math.min(Math.min(body.MaxRecords, 500), 10000 - start));
+      const items = Array.from({ length: n }, (_, i) => ({ id: start + i + 1, isNonBillable: (start + i + 1) % 10 === 0 }));
+      const next = start + n;
+      return jsonResponse({ items, pageDetails: { nextPageUrl: next < 10000 ? `${prefix}TimeEntries/query?cursor=${next}` : null } });
+    });
+    const s = new AutotaskService(config, logger);
+    const empty = await s.searchTimeEntries({ billable: true, page: 19, pageSize: 500 } as any);
+    expect(empty).toEqual([]);
+    const partial = await s.searchTimeEntries({ billable: true, page: 23, pageSize: 400 } as any);
+    expect(partial.length).toBe(200);
+    expect(partial.every((e: any) => e.isNonBillable === false)).toBe(true);
+    expect(partial[partial.length - 1].id).toBe(9999);
+  });
+
   test('no billable filter: every entry, exactly as before', async () => {
     fakeTenant();
     const r = await new AutotaskService(config, logger).searchTimeEntries({ pageSize: 500 } as any);
