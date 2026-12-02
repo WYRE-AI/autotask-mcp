@@ -8,7 +8,7 @@ The [Prompt Examples](/autotask-mcp/examples/overview/) show single prompts: you
 - **A schedule.** The work runs on its own (every hour, every weekday morning) instead of when someone remembers to ask.
 - **An agent with standing instructions.** You write the instructions once, test them, and reuse them on every run.
 - **The hosted gateway.** A scheduled agent runs in the cloud, not on your laptop, so it connects to the Autotask MCP server over HTTP through a gateway rather than through a local stdio process. See [Transports](/autotask-mcp/reference/transports/).
-- **Other connectors.** Results go where your team works, for example a Slack channel.
+- **Other connectors.** Results go where your team works, for example a Microsoft Teams channel.
 - **Writes back to Autotask.** Some workflows update tickets, so they need guardrails: a dry-run first, clear limits on which records they touch, and attribution that shows who (or what) made the change. See [Impersonation](/autotask-mcp/reference/impersonation/).
 
 ## Prompt or workflow?
@@ -31,4 +31,4 @@ Every guide in this section assumes that:
 
 ## Workflows
 
-- [Scheduled ticket triage](/autotask-mcp/advanced-workflows/scheduled-ticket-triage/): a Claude-managed scheduled agent that classifies new tickets by priority, moves them to In Progress, and posts a summary to Slack. No servers and no code.
+- [Scheduled ticket triage](/autotask-mcp/advanced-workflows/scheduled-ticket-triage/): a Claude-managed scheduled agent that classifies new tickets by priority, moves them to In Progress, and posts a summary to a Microsoft Teams channel. No servers and no code.
