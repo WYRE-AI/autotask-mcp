@@ -75,6 +75,10 @@ MODE: DRY RUN
 (While MODE is DRY RUN, do not call autotask_update_ticket. Do everything
 else, and report what you WOULD have changed.)
 
+SEARCH WINDOW: 24 hours
+(Only tickets created within the SEARCH WINDOW before this run are
+searched. Widen it for a catch-up run, then set it back.)
+
 You triage new Autotask tickets. Follow these steps exactly.
 
 1. Look up picklist IDs. Never hard-code or guess them.
@@ -87,7 +91,8 @@ You triage new Autotask tickets. Follow these steps exactly.
 
 2. Find new tickets.
    - Call autotask_search_tickets once with status = the New status ID,
-     createdAfter = 24 hours ago (ISO date), and pageSize = 100.
+     createdAfter = now minus the SEARCH WINDOW (ISO date), and
+     pageSize = 100.
    - <Optional: also set queueID to limit this to one queue. Get the ID
      from autotask_list_queues by its label "<Service Desk>".>
    - If the search returns a "No tickets found" error, that means there
@@ -102,11 +107,14 @@ You triage new Autotask tickets. Follow these steps exactly.
        than were returned. Say "at least <returned - handled> more
        remaining" and don't claim they were the oldest overall.
    - If anything is left, add a window warning to the summary. A
-     remaining ticket drops out of this search 24 hours after its
-     createDate, while it's still New. Name the oldest remaining
-     ticket and the time it leaves the window (its createDate plus
-     24 hours). If exactly 100 came back, say that older tickets may
-     already be close to leaving the window.
+     remaining ticket drops out of the normal search one SEARCH WINDOW
+     after its createDate, while it's still New.
+     - If fewer than 100 came back, name the oldest remaining ticket,
+       its createDate, and the time it leaves the window (its createDate
+       plus the SEARCH WINDOW).
+     - If exactly 100 came back, older tickets may exist that were not
+       returned, so the earliest deadline is unknown. Don't name a
+       deadline. Say "Earliest deadline unknown: run a catch-up now."
 
 3. For each ticket:
    a. Call autotask_get_ticket_details with the ticketID and
@@ -229,14 +237,18 @@ Either way, use an API user whose security level allows only what this workflow 
 ### The summary says "No new tickets" but there are some
 
 - Check the status label in the instructions matches your instance exactly. Run `autotask_list_ticket_statuses` in a chat to see the labels.
-- The search only covers tickets created in the last 24 hours. Older tickets that are still New are ignored. Widen `createdAfter` if you want them.
+- The search only covers tickets created within the `SEARCH WINDOW` (24 hours by default). Older tickets that are still New are ignored. See the next section to catch them up.
+- If you set a `queueID` filter, check the ticket is in that queue.
 
 ### Tickets left behind after a backlog or a pause
 
-Each run handles at most 25 tickets and reports the rest as remaining. Those tickets stay New, and each one leaves the 24-hour search window 24 hours after it was created. Once a ticket is outside the window, no later run picks it up or reports it. That can happen when more than 25 tickets an hour keep arriving, or when no runs happen for about a day (for example while the task is paused).
+Each run handles at most 25 tickets and reports the rest as remaining. Those tickets stay New, and each one leaves the search one `SEARCH WINDOW` after it was created. Once a ticket is outside the window, no later run picks it up or reports it. That can happen when more than 25 tickets an hour keep arriving, or when no runs happen for a whole window (for example while the task is paused).
 
-When a summary shows tickets remaining, run a catch-up before the time in its window warning: change `createdAfter = 24 hours ago` in the instructions to a wider window, such as 7 days ago, use **Run now** until nothing is left, then change it back. Do the same after pausing the task, widening the window to cover the whole pause.
-- If you set a `queueID` filter, check the ticket is in that queue.
+To catch up, change `SEARCH WINDOW` in the instructions to a wider value, use **Run now** until nothing is left, then set it back. Choose the wider value like this:
+
+- **The summary names a deadline:** run the catch-up before that time. A window that reaches back to the named ticket's createDate is enough.
+- **The summary says "Earliest deadline unknown":** the search page was full, so older tickets may not have been returned and may be about to leave the window. Catch up straight away with a generous window, such as 7 days.
+- **After a pause:** a ticket left over before the pause could be up to one window old when the pause began. Cover the pause **plus** the normal window. For example, after a 48-hour pause with a 24-hour window, use at least 72 hours. If the last summary before the pause named an older ticket, reach back to its createDate. If that summary said "Earliest deadline unknown", use a generous window, such as 7 days plus the pause.
 
 ### Rate limits
 
