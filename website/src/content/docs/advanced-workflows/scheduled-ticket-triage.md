@@ -101,6 +101,12 @@ You triage new Autotask tickets. Follow these steps exactly.
      - If exactly 100 came back (hasMore is true), there may be more
        than were returned. Say "at least <returned - handled> more
        remaining" and don't claim they were the oldest overall.
+   - If anything is left, add a window warning to the summary. A
+     remaining ticket drops out of this search 24 hours after its
+     createDate, while it's still New. Name the oldest remaining
+     ticket and the time it leaves the window (its createDate plus
+     24 hours). If exactly 100 came back, say that older tickets may
+     already be close to leaving the window.
 
 3. For each ticket:
    a. Call autotask_get_ticket_details with the ticketID and
@@ -157,7 +163,7 @@ subject: Ticket triage: <date and time of run> (<DRY RUN or LIVE>)
 
 body:
 <p>New tickets found: <n> | Updated: <n> | Skipped: <n> | Failed: <n>
-   <remaining line, if any></p>
+   <remaining line and window warning, if any></p>
 
 <p><b>Triaged</b></p>
 <ul>
@@ -224,6 +230,12 @@ Either way, use an API user whose security level allows only what this workflow 
 
 - Check the status label in the instructions matches your instance exactly. Run `autotask_list_ticket_statuses` in a chat to see the labels.
 - The search only covers tickets created in the last 24 hours. Older tickets that are still New are ignored. Widen `createdAfter` if you want them.
+
+### Tickets left behind after a backlog or a pause
+
+Each run handles at most 25 tickets and reports the rest as remaining. Those tickets stay New, and each one leaves the 24-hour search window 24 hours after it was created. Once a ticket is outside the window, no later run picks it up or reports it. That can happen when more than 25 tickets an hour keep arriving, or when no runs happen for about a day (for example while the task is paused).
+
+When a summary shows tickets remaining, run a catch-up before the time in its window warning: change `createdAfter = 24 hours ago` in the instructions to a wider window, such as 7 days ago, use **Run now** until nothing is left, then change it back. Do the same after pausing the task, widening the window to cover the whole pause.
 - If you set a `queueID` filter, check the ticket is in that queue.
 
 ### Rate limits
