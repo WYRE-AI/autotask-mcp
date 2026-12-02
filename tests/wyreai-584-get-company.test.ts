@@ -68,7 +68,15 @@ function setup(company: Record<string, unknown> | null, fields: unknown[] | Erro
   return { handler, getCompany, getFields };
 }
 
-const parse = (r: any) => JSON.parse(r.content[0].text);
+// Company records carry client-authored text, so the result is wrapped in the
+// untrusted-content boundary; parse the JSON between the tags. Error results
+// are not wrapped.
+const parse = (r: any) => {
+  const text: string = r.content[0].text;
+  const open = text.indexOf('<autotask-data>');
+  if (open < 0) return JSON.parse(text);
+  return JSON.parse(text.slice(open + '<autotask-data>'.length, text.indexOf('</autotask-data>')));
+};
 
 describe('WYREAI-584 autotask_get_company', () => {
   it('returns the full entity, not the compact search shape', async () => {

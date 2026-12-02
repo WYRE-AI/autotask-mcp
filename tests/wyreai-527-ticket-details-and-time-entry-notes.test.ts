@@ -91,7 +91,9 @@ describe('WYREAI-527 autotask_get_ticket_details content text', () => {
     expect(text).toContain('Triage: Confirmed on two laptops.');
 
     // Full record follows, so UDFs and every other fetched field reach the model.
-    const json = text.slice(text.indexOf('Full ticket record (JSON):') + 'Full ticket record (JSON):'.length).trim();
+    // The text is wrapped in the untrusted-content boundary; the record ends at its closing tag.
+    const afterLabel = text.slice(text.indexOf('Full ticket record (JSON):') + 'Full ticket record (JSON):'.length);
+    const json = afterLabel.slice(0, afterLabel.indexOf('</autotask-data>')).trim();
     const record = JSON.parse(json);
     expect(record.userDefinedFields).toEqual([{ name: 'Site', value: 'HQ' }]);
     expect(record.configurationItem).toMatchObject({ id: 9001, referenceTitle: 'HQ-FW01' });

@@ -13,6 +13,7 @@ import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
 import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
 import { vendorStatus } from '../utils/vendor-error.js';
 import { buildTicketSearchParams } from './intent-router.js';
+import { markUntrustedContent, untrustedContentToolName } from '../utils/untrusted-content.js';
 
 // Default concurrency for company/resource name enrichment. Autotask allows
 // only a handful of concurrent API threads per integration, so enrichment is
@@ -1870,6 +1871,10 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
+    // autotask_execute_tool returns the delegated tool's payload under its
+    // own name. Marking must follow args.toolName or every delegated
+    // ticket/note/contact result skips the untrusted-content boundary.
+    const contentToolName = untrustedContentToolName(name, args);
     this.logger.debug(`Calling tool: ${name}`, args);
 
     try {
@@ -1919,8 +1924,15 @@ export class AutotaskToolHandler {
           const card = await buildTicketCard(data, this.picklistCache, this.autotaskService, this.logger, recentNotes);
           if (card) data._card = card;
           this.logger.debug(`Successfully executed tool: ${name}`);
+          // The text carries client-authored fields (title, description,
+          // notes), so it gets the untrusted-content boundary. structuredContent
+          // stays the object the ticket card renders from; wrapping it would
+          // break the card.
           return {
-            content: [{ type: 'text', text: formatTicketDetailsText(data, card, recentNotes) }],
+            content: [{
+              type: 'text',
+              text: markUntrustedContent(contentToolName, formatTicketDetailsText(data, card, recentNotes)),
+            }],
             structuredContent: { message, data },
           };
         }
@@ -1931,7 +1943,12 @@ export class AutotaskToolHandler {
       }
 
       this.logger.debug(`Successfully executed tool: ${name}`);
-      return { content: [{ type: 'text', text: responseText }] };
+      // Marks results carrying text written outside this organisation - client
+      // email lands in ticket descriptions and notes verbatim. No-op for tools
+      // that return only IDs, enums and timestamps. See untrusted-content.ts.
+      return {
+        content: [{ type: 'text', text: markUntrustedContent(contentToolName, responseText) }],
+      };
 
     } catch (error) {
       this.logger.error(`Tool execution failed for ${name}:`, error);
