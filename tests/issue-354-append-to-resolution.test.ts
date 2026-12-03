@@ -389,6 +389,29 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(data.warning).toMatch(/resolutionVerified is unset/);
   });
 
+  const VENDOR_BODY = 'VENDORSECRET-internal-host-10.1.2.3 token=abc123';
+
+  test.each([
+    ['verify GET 503', { ticketGets: [ticketWith('A'), ticketWith('A'), { status: 503, body: { errors: [VENDOR_BODY] } }], expectStatus: /HTTP 503/, expectUnconfirmed: false }],
+    ['unconfirmed PATCH 503', { ticketGets: [ticketWith('A')], patch: { status: 503, body: { errors: [VENDOR_BODY] } }, expectStatus: /HTTP 503/, expectUnconfirmed: true }],
+  ])('vendor response body never appears in the result (%s)', async (_label, opts: any) => {
+    mockApi({ ticketGets: opts.ticketGets, patch: opts.patch });
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBeFalsy();
+    const text = result.content.map((c: { text: string }) => c.text).join('\n');
+    expect(text).not.toContain(VENDOR_BODY);
+    const data = payload(result).data;
+    expect(JSON.stringify(data)).not.toContain(VENDOR_BODY);
+    expect(data.warning).toMatch(opts.expectStatus);
+    if (opts.expectUnconfirmed) {
+      expect(data.resolutionWriteUnconfirmed).toBe(true);
+      expect(data.warning).toMatch(/could not be confirmed/);
+    } else {
+      expect(data.resolutionVerified).toBeNull();
+      expect(data.warning).toMatch(/reading it back failed/);
+    }
+  });
+
   test.each([[''], ['   \n']])('empty/whitespace summaryNotes %j: creates entry, skips append', async (notes) => {
     const fetchMock = mockApi();
     const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs, summaryNotes: notes });
