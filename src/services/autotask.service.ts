@@ -7,7 +7,7 @@
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
+import { AutotaskHttpClient, CallerEditPermissionError, QueryFilter, isAbortError } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -630,7 +630,19 @@ export class AutotaskService {
     }
   }
 
-  async updateTicket(id: number, updates: Partial<AutotaskTicket>, options: { putFallback?: boolean } = {}): Promise<void> {
+  async assertCallerCanEditTicket(ticketId: number) {
+    const http = await this.ensureClient();
+    try {
+      return await http.assertCallerIdentityForWrite('PATCH', '/Tickets');
+    } catch (error) {
+      if (error instanceof CallerEditPermissionError) {
+        throw new CallerEditPermissionError(error.code, error.message, error.status, ticketId);
+      }
+      throw error;
+    }
+  }
+
+  async updateTicket(id: number, updates: Partial<AutotaskTicket>, options: { putFallback?: boolean; requireCallerIdentity?: boolean } = {}): Promise<void> {
     const http = await this.ensureClient();
     try {
       // Field names only: values (e.g. a Resolution) can carry customer PII.
@@ -638,7 +650,11 @@ export class AutotaskService {
       await http.update('Tickets', id, updates as Record<string, any>, options);
       this.logger.info(`Ticket ${id} updated successfully`);
     } catch (error) {
-      this.logger.error(`Failed to update ticket ${id}:`, error);
+      if (error instanceof CallerEditPermissionError) {
+        this.logger.error(`Failed to update ticket ${id}:`, { code: error.code, status: error.status });
+      } else {
+        this.logger.error(`Failed to update ticket ${id}:`, error);
+      }
       throw error;
     }
   }
