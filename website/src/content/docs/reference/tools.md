@@ -25,7 +25,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_search_contacts` | Search for contacts | `searchTerm`, `companyID`, `isActive` |
-| `autotask_create_contact` | Create a new contact | `firstName`, `lastName`, `companyID` (required) |
+| `autotask_create_contact` | Create a new contact under its company (`POST /Companies/{companyID}/Contacts`) | `firstName`, `lastName`, `companyID` (required), `isActive` (optional, defaults to true) |
 
 ## Tickets
 
@@ -34,7 +34,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | `autotask_search_tickets` | Search for tickets | `searchTerm`, `companyID`, `status`, `priority`, `queueID`, `assignedResourceID` |
 | `autotask_get_ticket_details` | Get one ticket: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs) and recent notes, then the full ticket record as JSON | `ticketID` (required), `fullDetails` (untruncated description/resolution and all UDFs) |
 | `autotask_create_ticket` | Create a new ticket | `title`, `companyID` (required), `priority`, `status`, `queueID`, `description` |
-| `autotask_update_ticket` | Update a ticket; only provided fields change. `resolution` replaces the whole Resolution field (max 32000 characters) | `ticketId` (required), `title`, `status`, `priority`, `resolution` |
+| `autotask_update_ticket` | Update a ticket; only provided fields change. `resolution` replaces the whole Resolution field (max 32000 characters) | `ticketId` (required), `title`, `status`, `priority`, `queueID`, `ticketCategory`, `ticketType`, `source`, `resolution` |
 
 ## Time Entries
 
