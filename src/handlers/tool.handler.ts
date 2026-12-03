@@ -2061,13 +2061,8 @@ export class AutotaskToolHandler {
           : `updating the ticket failed: ${describeFailure(error)}`;
         return {
           failure: writeDefinitelyRejected(error)
-<<<<<<< HEAD
             ? partial(reason, 'not-applied', undefined, permissionError ? 'ask an Autotask admin or a user with ticket edit rights to append the notes' : howToAppend)
-            : partial(`updating the ticket failed without a definite answer: ${describeFailure(error)}`, 'unconfirmed', { before: current.length, expected: next.length }),
-=======
-            ? partial(`updating the ticket failed: ${describeFailure(error)}`)
             : partial(`updating the ticket failed without a definite answer (${httpStatusOnly(error)})`, 'unconfirmed', { before: current.length, expected: next.length }),
->>>>>>> 703671f1844fd528016bc6c272efd0dc9434f57f
         };
       }
       // Best-effort read-back, still under the lock. There is no version
