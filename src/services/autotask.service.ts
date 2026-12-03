@@ -208,7 +208,8 @@ export class AutotaskService {
     filters: QueryFilter[],
     options: { page?: number; pageSize?: number },
     defaultSize: number,
-    maxSize: number
+    maxSize: number,
+    keep?: (item: T) => boolean
   ): Promise<{ items: T[]; page: number; pageSize: number }> {
     const page = Math.max(1, Math.floor(Number(options.page) || 1));
     const pageSize = Math.max(1, Math.min(Math.floor(Number(options.pageSize) || defaultSize), maxSize));
@@ -219,8 +220,28 @@ export class AutotaskService {
         'Narrow the search instead (for example a shorter date range, or a resource or company filter).'
       );
     }
-    const fetched = await http.query<T>(entity, filters, { maxRecords: targetEnd });
-    return { items: fetched.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+    if (!keep) {
+      const fetched = await http.query<T>(entity, filters, { maxRecords: targetEnd });
+      return { items: fetched.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+    }
+    // A check on the returned rows (the server filter is not exact): read further until the page
+    // is full of kept rows or the results end, doubling up to MAX_PAGED_RECORDS rows read.
+    let maxRecords = targetEnd;
+    for (;;) {
+      const fetched = await http.query<T>(entity, filters, { maxRecords });
+      const kept = fetched.filter(keep);
+      if (kept.length >= targetEnd || fetched.length < maxRecords) {
+        return { items: kept.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+      }
+      if (maxRecords >= MAX_PAGED_RECORDS) {
+        // More rows exist but the page is not full: a short page here would look like the end.
+        throw new Error(
+          `Reading page ${page} (pageSize ${pageSize}) needs more than ${MAX_PAGED_RECORDS} rows, the paging limit. ` +
+          "Narrow the search instead (for example a shorter date range, or a resource or company filter)."
+        );
+      }
+      maxRecords = Math.min(maxRecords * 2, MAX_PAGED_RECORDS);
+    }
   }
 
   private async ensureClient(): Promise<AutotaskHttpClient> {
@@ -2971,8 +2992,14 @@ export class AutotaskService {
         filters.push({ op: 'eq', field: 'isNonBillable', value: !(options as any).billable });
       }
 
+      // Autotask's isNonBillable filter is not exact: billable=true still returned entries it
+      // reports as isNonBillable=true (time with no contract), so the returned value is checked too.
+      const billable = (options as any).billable;
+      const keep = billable === undefined || billable === null
+        ? undefined
+        : (t: AutotaskTimeEntry) => Boolean((t as any).isNonBillable) === !billable;
       const { items } = await this.queryPage<AutotaskTimeEntry>(
-        http, 'TimeEntries', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
+        http, 'TimeEntries', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500, keep);
       this.logger.info(`Retrieved ${items.length} time entries`);
       return items;
     } catch (error) {
