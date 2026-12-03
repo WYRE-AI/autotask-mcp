@@ -162,6 +162,12 @@ function describeFailure(error: unknown): string {
   return status !== undefined && !msg.includes(`HTTP ${status}`) ? `HTTP ${status}: ${msg}` : msg;
 }
 
+/** HTTP status only — never the vendor response body, which can contain secrets. */
+function httpStatusOnly(error: unknown): string {
+  const status = vendorStatus(error);
+  return status !== undefined ? `HTTP ${status}` : 'no HTTP status';
+}
+
 function buildTicketPayload(args: Record<string, any>): Record<string, any> {
   const payload: Record<string, any> = {};
   for (const field of TICKET_WRITABLE_FIELDS) {
@@ -2043,7 +2049,7 @@ export class AutotaskToolHandler {
         return {
           failure: writeDefinitelyRejected(error)
             ? partial(`updating the ticket failed: ${describeFailure(error)}`)
-            : partial(`updating the ticket failed without a definite answer: ${describeFailure(error)}`, 'unconfirmed', { before: current.length, expected: next.length }),
+            : partial(`updating the ticket failed without a definite answer (${httpStatusOnly(error)})`, 'unconfirmed', { before: current.length, expected: next.length }),
         };
       }
       // Best-effort read-back, still under the lock. There is no version
@@ -2064,9 +2070,7 @@ export class AutotaskToolHandler {
       } catch (error) {
         const status = vendorStatus(error);
         this.logger.debug(`Resolution read-back for ticket ${ticketId} failed; result left unverified:`, { status });
-        const detail = describeFailure(error);
-        const statusBit = status !== undefined && !detail.includes(`HTTP ${status}`) ? `HTTP ${status}: ${detail}` : detail;
-        verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed (${statusBit}). resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
+        verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed (${httpStatusOnly(error)}). resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
       }
       return { next, verified, verifyWarning };
     });
