@@ -360,8 +360,30 @@ describe('autotask_create_time_entry appendToResolution', () => {
     });
     expect(data.warning).toMatch(/could not be confirmed/);
     expect(data.warning).toMatch(/If it is still the earlier text/);
+    expect(data.warning).toMatch(/Wait briefly|wait and read it again/i);
+    expect(data.warning).toMatch(/Do not rewrite the Resolution from this result/);
+    expect(data.warning).toMatch(/delayed first write/);
     expect(data.warning).toMatch(/does not prove this append landed/);
     expect(data.warning).not.toMatch(/was NOT updated/);
+    // Must not tell the caller to replace Resolution while the first write may still land.
+    expect(data.warning).not.toMatch(/If it is still the earlier text, call autotask_update_ticket/);
+  });
+
+  test.each([
+    ['HTTP 503', { status: 503, body: {} }, /HTTP 503/],
+    ['HTTP 404', { status: 404, body: { errors: ['not found'] } }, /not found \(HTTP 404\)/],
+  ])('PATCH succeeds but verification GET fails (%s): warning with vendor status, still a non-error', async (_label, reply, statusRe) => {
+    const fetchMock = mockApi({ ticketGets: [ticketWith('A'), ticketWith('A'), reply] });
+    const result = await makeHandler().callTool('autotask_create_time_entry', { ...baseArgs });
+    expect(result.isError).toBeFalsy();
+    expect(routes(fetchMock)).toEqual(['GET /Tickets/100', 'POST /TimeEntries', 'GET /Tickets/100', 'PATCH /Tickets', 'GET /Tickets/100']);
+    const data = payload(result).data;
+    expect(data).toMatchObject({ timeEntryId: 4242, resolutionAppended: true, resolutionVerified: null, resolutionLength: 6 });
+    expect(data.warning).toMatch(/WAS created/);
+    expect(data.warning).toMatch(/reading it back failed/);
+    expect(data.warning).toMatch(statusRe);
+    expect(data.warning).toMatch(/do NOT create the time entry again/i);
+    expect(data.warning).toMatch(/resolutionVerified is unset/);
   });
 
   test.each([[''], ['   \n']])('empty/whitespace summaryNotes %j: creates entry, skips append', async (notes) => {
