@@ -1,7 +1,7 @@
 // AUTOTASK_DEFAULT_QUEUE_ID: autotask_create_ticket uses this queue when the
 // caller gives no queueID. An explicit queueID always wins, a malformed value
-// is a startup error (never silently ignored), and gateway mode ignores it
-// because a queue ID belongs to one tenant.
+// is logged as a warning and ignored (no default queue; nothing else breaks),
+// and gateway mode ignores it because a queue ID belongs to one tenant.
 
 jest.mock('autotask-node', () => ({
   AutotaskClient: {
@@ -83,11 +83,21 @@ describe('parseDefaultQueueId', () => {
   });
 
   test.each(['abc', '0', '-1', '1.5', '1e3', '0x10', '12abc', '+5', '99999999999999999999'])(
-    'refuses %p with a clear error',
+    'ignores %p with a warning naming the setting, instead of throwing',
     (raw) => {
-      expect(() => parseDefaultQueueId(raw)).toThrow(/Invalid AUTOTASK_DEFAULT_QUEUE_ID/);
+      const warn = jest.fn();
+      expect(parseDefaultQueueId(raw, warn)).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toMatch(/Invalid AUTOTASK_DEFAULT_QUEUE_ID/);
+      expect(String(warn.mock.calls[0][0])).toMatch(/no default queue/);
     }
   );
+
+  test('a valid value logs nothing', () => {
+    const warn = jest.fn();
+    expect(parseDefaultQueueId('12345', warn)).toBe(12345);
+    expect(warn).not.toHaveBeenCalled();
+  });
 });
 
 describe('loadEnvironmentConfig', () => {
@@ -107,9 +117,16 @@ describe('loadEnvironmentConfig', () => {
     expect(loadEnvironmentConfig().autotask.defaultQueueId).toBeUndefined();
   });
 
-  test('a malformed value stops startup instead of being ignored', () => {
+  test('a malformed value is ignored with a warning, so startup still succeeds with no default queue', () => {
     process.env.AUTOTASK_DEFAULT_QUEUE_ID = 'triage';
-    expect(() => loadEnvironmentConfig()).toThrow(/Invalid AUTOTASK_DEFAULT_QUEUE_ID/);
+    const warn = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const loaded = loadEnvironmentConfig();
+      expect(loaded.autotask.defaultQueueId).toBeUndefined();
+      expect(warn.mock.calls.some(c => String(c[0]).includes('Invalid AUTOTASK_DEFAULT_QUEUE_ID'))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('gateway mode does not parse it: a malformed value is ignored with a warning, not a startup error', () => {

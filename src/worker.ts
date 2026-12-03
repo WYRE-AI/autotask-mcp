@@ -115,17 +115,17 @@ function getAppServer(env: Env): AutotaskMcpServer {
     autotask,
   };
 
-  // Env mode: throws on a malformed value, like the Node entry point. Gateway
-  // mode never applies it (a queue ID belongs to one tenant), so it is not
-  // parsed there: a typo in a setting the Worker ignores must not fail every
-  // request.
+  // Env mode: a malformed value is logged and ignored (no default queue), like
+  // the Node entry point, so the MCP handler is still built and every other
+  // tool keeps working. Gateway mode never applies it (a queue ID belongs to
+  // one tenant), so it is not parsed there.
   let defaultQueueId: number | undefined;
   if (env.AUTH_MODE === 'gateway') {
     if (env.AUTOTASK_DEFAULT_QUEUE_ID?.trim()) {
       logger.warn('AUTOTASK_DEFAULT_QUEUE_ID is ignored in gateway mode (queue IDs are tenant-specific).');
     }
   } else {
-    defaultQueueId = parseDefaultQueueId(env.AUTOTASK_DEFAULT_QUEUE_ID);
+    defaultQueueId = parseDefaultQueueId(env.AUTOTASK_DEFAULT_QUEUE_ID, (message) => logger.warn(message));
   }
 
   appServer = new AutotaskMcpServer(config, logger, {

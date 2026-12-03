@@ -154,8 +154,8 @@ describe('Cloudflare Worker entrypoint', () => {
   });
 });
 
-// AUTOTASK_DEFAULT_QUEUE_ID: env mode refuses a malformed value; gateway mode
-// never applies the setting, so a typo in it must not fail requests. The
+// AUTOTASK_DEFAULT_QUEUE_ID: a malformed value never fails requests. Env mode
+// logs it and runs with no default queue; gateway mode never applies it. The
 // Worker caches its server per isolate, so each case loads a fresh module.
 describe('Worker AUTOTASK_DEFAULT_QUEUE_ID handling', () => {
   function freshWorker(): typeof worker {
@@ -188,22 +188,18 @@ describe('Worker AUTOTASK_DEFAULT_QUEUE_ID handling', () => {
     expect((body.result?.tools ?? []).length).toBeGreaterThan(10);
   });
 
-  it('env mode still refuses a malformed value', async () => {
+  it('env mode serves requests when the value is malformed (logged, no default queue)', async () => {
     const w = freshWorker();
-    let failed = false;
-    try {
-      const res = await w.fetch(
-        new Request('http://worker.local/mcp', {
-          method: 'POST',
-          headers: MCP_HEADERS,
-          body: JSON.stringify(listTools),
-        }),
-        { AUTOTASK_DEFAULT_QUEUE_ID: 'triage' }
-      );
-      failed = res.status >= 400;
-    } catch (err) {
-      failed = /Invalid AUTOTASK_DEFAULT_QUEUE_ID/.test(String(err));
-    }
-    expect(failed).toBe(true);
+    const res = await w.fetch(
+      new Request('http://worker.local/mcp', {
+        method: 'POST',
+        headers: MCP_HEADERS,
+        body: JSON.stringify(listTools),
+      }),
+      { AUTOTASK_DEFAULT_QUEUE_ID: 'triage' }
+    );
+    expect(res.status).toBe(200);
+    const body = await mcpBody<{ result?: { tools?: unknown[] } }>(res);
+    expect((body.result?.tools ?? []).length).toBeGreaterThan(10);
   });
 });
