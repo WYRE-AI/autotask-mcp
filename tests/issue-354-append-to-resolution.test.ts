@@ -250,10 +250,13 @@ describe('autotask_create_time_entry appendToResolution', () => {
     expect(routes(fetchMock)).toContain('PATCH /Tickets');
     const data = payload(result).data;
     expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false });
+    expect(data).toMatchObject({ resolutionWriteUnconfirmed: true });
     expect(data.warning).toMatch(/WAS created/);
     expect(data.warning).toMatch(/HTTP 500/);
-    expect(data.warning).toMatch(/autotask_update_ticket/);
+    expect(data.warning).toMatch(/could not be confirmed/);
     expect(data.warning).toMatch(/autotask_get_ticket_details/);
+    expect(data.warning).toMatch(/Do not rewrite the Resolution from this result/);
+    expect(data.warning).not.toMatch(/If it is still the earlier text, call autotask_update_ticket/);
   });
 
   test('post-create GET failure: partial success, no PATCH attempted', async () => {
