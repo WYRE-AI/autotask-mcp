@@ -93,6 +93,12 @@ describe('parseDefaultQueueId', () => {
     }
   );
 
+  test('never logs the rejected value, in case a secret was pasted into the setting', () => {
+    const warn = jest.fn();
+    expect(parseDefaultQueueId('pasted-secret-value-123', warn)).toBeUndefined();
+    expect(String(warn.mock.calls[0][0])).not.toContain('pasted-secret');
+  });
+
   test('a valid value logs nothing', () => {
     const warn = jest.fn();
     expect(parseDefaultQueueId('12345', warn)).toBe(12345);

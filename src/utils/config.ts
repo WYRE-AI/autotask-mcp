@@ -134,9 +134,10 @@ export function parseDefaultQueueId(
   if (value === '') return undefined;
   const parsed = Number(value);
   if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) {
-    // A queue ID is not sensitive; the echo is capped so a pasted value cannot flood the log.
+    // The value itself is never logged: if a secret were pasted into this
+    // setting by mistake, the log must not show any of it.
     warn(
-      `Invalid AUTOTASK_DEFAULT_QUEUE_ID: ${JSON.stringify(value.slice(0, 40))}. It must be a positive integer ` +
+      'Invalid AUTOTASK_DEFAULT_QUEUE_ID: it must be a positive integer ' +
         '(an Autotask queue ID, see autotask_list_queues). Ignoring it: autotask_create_ticket has no default queue.'
     );
     return undefined;
