@@ -1999,7 +1999,7 @@ export class AutotaskToolHandler {
     const partial = (reason: string, kind: PartialKind = 'not-applied', lengths?: { before: number; expected: number }) => {
       const warning =
         kind === 'unconfirmed'
-          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved, so do not re-send it blindly. Read the current Resolution with autotask_get_ticket_details (fullDetails: true) and compare it with the state before this call (resolutionLengthBefore characters) and the expected result (expectedResolutionLength characters, the earlier text + "\\r\\n\\r\\n" + the summaryNotes). If it matches the expected result, nothing is left to do. If it is still the earlier text, ${appendCall}. If it matches neither (someone else edited it), reconcile it manually; finding the summary somewhere in the text does not prove this append landed.`
+          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved, so do not re-send or replace it blindly. Wait briefly, then read the current Resolution with autotask_get_ticket_details (fullDetails: true) and compare it with the state before this call (resolutionLengthBefore characters) and the expected result (expectedResolutionLength characters, the earlier text + "\\r\\n\\r\\n" + the summaryNotes). If it matches the expected result, nothing is left to do. If it is still the earlier text, wait and read it again — the first write may still be in flight, and replacing the Resolution now can be overwritten if that write lands later (the process-local lock is released when this call returns and does not carry that uncertainty forward). Do not rewrite the Resolution from this result. If a later read still shows the earlier text and you need to finish the append, do so knowing a delayed first write could still overwrite a newer Resolution. If it matches neither (someone else edited it), reconcile it manually; finding the summary somewhere in the text does not prove this append landed.`
           : kind === 'over-limit'
             ? `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, shorten the text to add or edit the current Resolution so the combined value is at most ${RESOLUTION_MAX_LENGTH} characters, then call autotask_update_ticket with ticketId ${ticketId} and that resolution.`
             : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${howToAppend}.`;
@@ -2051,16 +2051,27 @@ export class AutotaskToolHandler {
       // (Autotask UI, another integration or server) from racing the PATCH,
       // but it does report when the saved value isn't what we wrote.
       let verified: boolean | null = null;
+      let verifyWarning: string | undefined;
       try {
-        const { ticket: after } = await s.getTicketWithStatus(ticketId);
-        if (after) verified = (after.resolution ?? '') === next;
+        const { ticket: after, status: afterStatus } = await s.getTicketWithStatus(ticketId);
+        if (after) {
+          verified = (after.resolution ?? '') === next;
+        } else {
+          // 404 is returned as null rather than thrown, so the status must be
+          // copied into the warning here or it is lost.
+          verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed: ${notFoundDetail(ticketId, afterStatus)}. resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
+        }
       } catch (error) {
-        this.logger.debug(`Resolution read-back for ticket ${ticketId} failed; result left unverified:`, { status: vendorStatus(error) });
+        const status = vendorStatus(error);
+        this.logger.debug(`Resolution read-back for ticket ${ticketId} failed; result left unverified:`, { status });
+        const detail = describeFailure(error);
+        const statusBit = status !== undefined && !detail.includes(`HTTP ${status}`) ? `HTTP ${status}: ${detail}` : detail;
+        verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed (${statusBit}). resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
       }
-      return { next, verified };
+      return { next, verified, verifyWarning };
     });
     if ('failure' in outcome) return outcome.failure;
-    const { next, verified } = outcome;
+    const { next, verified, verifyWarning } = outcome;
     if (verified === false) {
       return {
         result: {
@@ -2074,8 +2085,16 @@ export class AutotaskToolHandler {
       };
     }
     return {
-      result: { timeEntryId: id, resolutionAppended: true, resolutionVerified: verified, resolutionLength: next.length },
-      message: `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId} (now ${next.length} characters).`,
+      result: {
+        timeEntryId: id,
+        resolutionAppended: true,
+        resolutionVerified: verified,
+        resolutionLength: next.length,
+        ...(verifyWarning && { warning: verifyWarning }),
+      },
+      message: verifyWarning
+        ? `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId}, but the verification read failed.`
+        : `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId} (now ${next.length} characters).`,
     };
   }
 
