@@ -634,9 +634,23 @@ export class AutotaskHttpClient {
       return undefined as unknown as T;
     }
 
-    const text = await response.text().catch(() => '');
-    // An abort while reading the body leaves text '' — don't let that pass as
-    // an empty success (it would cache empty field info).
+    // A 2xx whose body can't be read must fail: treating it as empty would
+    // make a paginated query stop early and look complete. Non-2xx keeps the
+    // vendor status below even when the body is unreadable.
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // An abort while reading the body must not pass as an empty success
+      // (it would cache empty field info).
+      if (opts.signal?.aborted) throw abortError(method, path);
+      if (response.ok) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Path shape only: the raw path can carry query values (e.g. an email).
+        throw new Error(`Autotask ${method} ${rawRequestPathShape(path)} returned ${response.status} but the response body could not be read: ${msg}`, { cause: err });
+      }
+      text = '';
+    }
     if (opts.signal?.aborted) throw abortError(method, path);
 
     if (!response.ok) {
