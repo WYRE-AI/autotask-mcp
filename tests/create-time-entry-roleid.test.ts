@@ -32,6 +32,9 @@ const config: McpServerConfig = {
 function makeHandler() {
   const service = new AutotaskService(config, logger);
   const getTicketSpy = jest.spyOn(service, 'getTicket');
+  // The handler reads the parent ticket through getTicketWithStatus (to keep
+  // an HTTP 404 apart from other misses); route it through the getTicket spy.
+  jest.spyOn(service, 'getTicketWithStatus').mockImplementation(async (id: number) => ({ ticket: await service.getTicket(id) }));
   const getTaskSpy = jest.spyOn(service, 'getTask');
   const createSpy = jest.spyOn(service, 'createTimeEntry').mockResolvedValue(4242);
   // Resource 12 holds no roles unless a test says otherwise, so the fallback

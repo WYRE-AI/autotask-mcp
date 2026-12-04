@@ -748,6 +748,11 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         source: {
           type: 'number',
           description: 'Ticket source ID (picklist, e.g. Phone, Email, Portal). Use autotask_get_field_info (entityType "Tickets", fieldName "source") to discover valid values.'
+        },
+        resolution: {
+          type: 'string',
+          maxLength: 32000,
+          description: 'Ticket Resolution field (a ticket-level field, not a note). REPLACES the whole existing Resolution text — it does not append. To add to it, first read the current value with autotask_get_ticket_details (fullDetails: true) and send existing + new text, or use appendToResolution on autotask_create_time_entry. Max 32000 characters.'
         }
       },
       required: ['ticketId']
@@ -1035,6 +1040,10 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         internalNotes: {
           type: 'string',
           description: 'Internal notes for the time entry'
+        },
+        appendToResolution: {
+          type: 'boolean',
+          description: 'Mirrors the "append to resolution" checkbox in the Autotask time entry form. Ticket time entries only (requires ticketID; rejected with taskID or Regular Time). After the entry is created, its summaryNotes (never internalNotes) are appended to the ticket\'s Resolution, separated by a blank line (\\r\\n\\r\\n) when the Resolution already has text. Fails before creating anything if the result would exceed the 32000-character Resolution limit. Appends to the same ticket are serialized within this server process only; a concurrent edit in the Autotask UI or by another server instance between the read and the write can still be lost. If the entry is created but the Resolution update fails, the result says so (resolutionAppended: false) and the entry must not be re-created. If the write cannot be confirmed, wait and reread before rewriting: a delayed first write can still land.'
         }
       },
       required: ['dateWorked', 'hoursWorked', 'summaryNotes']

@@ -105,6 +105,69 @@ const OPPORTUNITY_WRITABLE_FIELDS = [
   'userDefinedFields'
 ] as const;
 
+// Tickets.resolution max length (Autotask entity docs).
+const RESOLUTION_MAX_LENGTH = 32000;
+
+/** Autotask UI behaviour: blank line between old and new text, none when the field is empty. */
+function joinResolution(existing: string, addition: string): string {
+  return existing.length > 0 ? `${existing}\r\n\r\n${addition}` : addition;
+}
+
+/**
+ * Per-ticket in-process lock for the Resolution read-modify-write. Module-level
+ * on purpose: the HTTP gateway / Worker builds a new server and tool handler per
+ * request, so an instance-level map would never see a concurrent request.
+ * Keyed by tenant + ticket id. Each entry is the tail of that key's chain; it
+ * is deleted once the tail settles and nobody queued behind it.
+ */
+const resolutionLocks = new Map<string, Promise<void>>();
+
+async function withResolutionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = resolutionLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const tail = new Promise<void>((resolve) => { release = resolve; });
+  // The tail only ever resolves, so a failing holder cannot poison the chain.
+  const chained = previous.then(() => tail);
+  resolutionLocks.set(key, chained);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (resolutionLocks.get(key) === chained) resolutionLocks.delete(key);
+  }
+}
+
+/**
+ * True when a failed write is known not to have been applied: a typed
+ * rate-limit error (thread-limit 429 or local cooldown, both rejected before
+ * Autotask processed anything) or any 4xx answer. Network errors, timeouts
+ * and 5xx answers leave the write state unknown.
+ */
+function writeDefinitelyRejected(error: unknown): boolean {
+  if (error instanceof AutotaskRateLimitError) return true;
+  const status = (error as { status?: number })?.status;
+  return typeof status === 'number' && status >= 400 && status < 500;
+}
+
+function notFoundDetail(ticketId: number, status?: number): string {
+  return status === 404
+    ? `ticket ${ticketId} was not found (HTTP 404)`
+    : `ticket ${ticketId} came back empty (no ticket in the response)`;
+}
+
+function describeFailure(error: unknown): string {
+  const status = (error as { status?: number })?.status;
+  const msg = error instanceof Error ? error.message : String(error);
+  return status !== undefined && !msg.includes(`HTTP ${status}`) ? `HTTP ${status}: ${msg}` : msg;
+}
+
+/** HTTP status only — never the vendor response body, which can contain secrets. */
+function httpStatusOnly(error: unknown): string {
+  const status = vendorStatus(error);
+  return status !== undefined ? `HTTP ${status}` : 'no HTTP status';
+}
+
 function buildTicketPayload(args: Record<string, any>): Record<string, any> {
   const payload: Record<string, any> = {};
   for (const field of TICKET_WRITABLE_FIELDS) {
@@ -969,11 +1032,15 @@ export class AutotaskToolHandler {
   }
 
   private async loadParent(kind: 'Ticket' | 'Task', id: number): Promise<{ assignedResourceID?: number | null; assignedResourceRoleID?: number | null }> {
-    const parent = kind === 'Ticket'
-      ? await this.autotaskService.getTicket(id)
-      : await this.autotaskService.getTask(id);
+    let status: number | undefined;
+    let parent: unknown;
+    if (kind === 'Ticket') {
+      ({ ticket: parent, status } = await this.autotaskService.getTicketWithStatus(id));
+    } else {
+      parent = await this.autotaskService.getTask(id);
+    }
     if (parent === null) {
-      throw new Error(`No ${kind} found matching "${id}"`);
+      throw new Error(`No ${kind} found matching "${id}"${status === 404 ? ' (HTTP 404)' : ''}`);
     }
     return parent as { assignedResourceID?: number | null; assignedResourceRoleID?: number | null };
   }
@@ -1116,7 +1183,15 @@ export class AutotaskToolHandler {
         const { ticketId, ...rest } = a;
         const payload = buildTicketPayload(rest);
         await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
-        await s.updateTicket(ticketId, payload);
+        if (payload.resolution !== undefined) {
+          // Same per-ticket lock as appendToResolution, so a replacement can't
+          // land between an append's reread and its PATCH and be erased.
+          // No PUT fallback: a PUT carrying only some fields can clear the rest
+          // of the ticket, so a PATCH 404 fails with the vendor status instead.
+          await withResolutionLock(`${s.getTenantKey() ?? ''}:${ticketId}`, () => s.updateTicket(ticketId, payload, { putFallback: false }));
+        } else {
+          await s.updateTicket(ticketId, payload);
+        }
         return { result: ticketId, message: `Successfully updated ticket ${ticketId}` };
       }],
       // Ticket Charges
@@ -1213,6 +1288,16 @@ export class AutotaskToolHandler {
         if (a.projectID !== undefined) {
           throw new Error(`Autotask time entries cannot be logged against a project. Log the time against a task within project ${a.projectID} (taskID), against a ticket (ticketID), or omit both for Regular Time.`);
         }
+        // appendToResolution is not a TimeEntries field: strip it so it never
+        // reaches the POST body (Autotask rejects unknown fields).
+        if (a.appendToResolution !== undefined && typeof a.appendToResolution !== 'boolean') {
+          throw new Error('appendToResolution must be a boolean (true or false). Nothing was created.');
+        }
+        const appendToResolution = a.appendToResolution === true;
+        delete a.appendToResolution;
+        if (appendToResolution && (!a.ticketID || (a.taskID !== undefined && a.taskID !== null))) {
+          throw new Error('appendToResolution only applies to ticket time entries: provide ticketID and omit taskID. It is not supported for task time entries or Regular Time. Nothing was created.');
+        }
         // If no resource specified at all, prompt the user
         if (!a.resourceID && !a.resourceName) {
           return { result: null, message: 'Please specify who is logging this time. Provide a resourceName (e.g., "Will Spence") or resourceID.' };
@@ -1256,7 +1341,10 @@ export class AutotaskToolHandler {
           }
         }
         delete a.roleName;
-        const id = await s.createTimeEntry(a); return { result: id, message: `Successfully created time entry with ID: ${id}` };
+        if (!appendToResolution) {
+          const id = await s.createTimeEntry(a); return { result: id, message: `Successfully created time entry with ID: ${id}` };
+        }
+        return this.createTimeEntryAppendingResolution(s, a);
       }],
 
       // Projects
@@ -1861,6 +1949,160 @@ export class AutotaskToolHandler {
   }
 
   /**
+   * autotask_create_time_entry with appendToResolution: true (issue #354).
+   * Autotask has no TimeEntries field for the UI's "append to resolution"
+   * checkbox, so it is a second write to Tickets.resolution.
+   *
+   * Failure policy: anything that fails BEFORE the entry exists (ticket
+   * pre-read, overflow) throws, because nothing was written and a retry is
+   * safe. Anything that fails AFTER it exists returns a NON-error result with
+   * resolutionAppended: false and a warning, so the caller does not treat the
+   * call as failed and re-create (double-bill) the time entry.
+   */
+  private async createTimeEntryAppendingResolution(
+    s: AutotaskService,
+    entry: Record<string, any>
+  ): Promise<{ result: Record<string, unknown>; message: string }> {
+    const ticketId = entry.ticketID as number;
+    const notes = typeof entry.summaryNotes === 'string' ? entry.summaryNotes : '';
+    const hasNotes = notes.trim().length > 0;
+
+    if (hasNotes) {
+      let before: { resolution?: string | null } | null;
+      let beforeStatus: number | undefined;
+      try {
+        ({ ticket: before, status: beforeStatus } = await s.getTicketWithStatus(ticketId));
+      } catch (error) {
+        // Keep the typed error so the caller gets rate_limited + retry_after_seconds.
+        if (error instanceof AutotaskRateLimitError) throw error;
+        throw new Error(`Could not read ticket ${ticketId} to check the Resolution limit (${describeFailure(error)}). The time entry was NOT created.`, { cause: error });
+      }
+      if (!before) {
+        const detail = notFoundDetail(ticketId, beforeStatus);
+        throw new Error(`${detail.charAt(0).toUpperCase()}${detail.slice(1)}. The time entry was NOT created.`);
+      }
+      const current = before.resolution ?? '';
+      const next = joinResolution(current, notes);
+      if (next.length > RESOLUTION_MAX_LENGTH) {
+        throw new Error(`Appending to the Resolution of ticket ${ticketId} would exceed the ${RESOLUTION_MAX_LENGTH}-character limit (current length ${current.length}, added ${next.length - current.length}). The time entry was NOT created. Shorten summaryNotes, or create the entry without appendToResolution.`);
+      }
+    }
+
+    const id = await s.createTimeEntry(entry);
+    const created = `Successfully created time entry with ID: ${id}`;
+
+    if (!hasNotes) {
+      return {
+        result: { timeEntryId: id, resolutionAppended: false, reason: 'summaryNotes is empty, so there was nothing to append to the Resolution.' },
+        message: `${created}. Resolution not updated: summaryNotes is empty.`,
+      };
+    }
+
+    const dontRecreate = `PARTIAL SUCCESS: time entry ${id} WAS created — do NOT create it again or retry this call.`;
+    const appendCall = `call autotask_update_ticket with ticketId ${ticketId} and resolution set to the existing text + "\\r\\n\\r\\n" + the summaryNotes (omit the separator if it was empty)`;
+    const howToAppend = `read the current Resolution with autotask_get_ticket_details (fullDetails: true) and ${appendCall}`;
+    type PartialKind = 'not-applied' | 'over-limit' | 'unconfirmed';
+    const partial = (reason: string, kind: PartialKind = 'not-applied', lengths?: { before: number; expected: number }) => {
+      const warning =
+        kind === 'unconfirmed'
+          ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved, so do not re-send or replace it blindly. Wait briefly, then read the current Resolution with autotask_get_ticket_details (fullDetails: true) and compare it with the state before this call (resolutionLengthBefore characters) and the expected result (expectedResolutionLength characters, the earlier text + "\\r\\n\\r\\n" + the summaryNotes). If it matches the expected result, nothing is left to do. If it is still the earlier text, wait and read it again — the first write may still be in flight, and replacing the Resolution now can be overwritten if that write lands later (the process-local lock is released when this call returns and does not carry that uncertainty forward). Do not rewrite the Resolution from this result. If a later read still shows the earlier text and you need to finish the append, do so knowing a delayed first write could still overwrite a newer Resolution. If it matches neither (someone else edited it), reconcile it manually; finding the summary somewhere in the text does not prove this append landed.`
+          : kind === 'over-limit'
+            ? `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, shorten the text to add or edit the current Resolution so the combined value is at most ${RESOLUTION_MAX_LENGTH} characters, then call autotask_update_ticket with ticketId ${ticketId} and that resolution.`
+            : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${howToAppend}.`;
+      return {
+        result: {
+          timeEntryId: id,
+          timeEntryCreated: true,
+          resolutionAppended: false,
+          ...(kind === 'unconfirmed' && { resolutionWriteUnconfirmed: true }),
+          ...(lengths && { resolutionLengthBefore: lengths.before, expectedResolutionLength: lengths.expected }),
+          warning,
+        },
+        message: kind === 'unconfirmed'
+          ? `${created}. WARNING: Resolution update could not be confirmed (${reason}).`
+          : `${created}. WARNING: Resolution NOT updated (${reason}).`,
+      };
+    };
+
+    // Serialized per tenant+ticket within this process only: the reread and the
+    // PATCH must not interleave with another append on the same ticket.
+    const lockKey = `${s.getTenantKey() ?? ''}:${ticketId}`;
+    const outcome = await withResolutionLock(lockKey, async () => {
+      let fresh: { resolution?: string | null } | null;
+      let freshStatus: number | undefined;
+      try {
+        // Fresh read right before the write keeps the lost-update window small.
+        ({ ticket: fresh, status: freshStatus } = await s.getTicketWithStatus(ticketId));
+      } catch (error) {
+        return { failure: partial(`re-reading the ticket failed: ${describeFailure(error)}`) };
+      }
+      if (!fresh) return { failure: partial(`it could not be re-read: ${notFoundDetail(ticketId, freshStatus)}`) };
+      const current = fresh.resolution ?? '';
+      const next = joinResolution(current, notes);
+      if (next.length > RESOLUTION_MAX_LENGTH) {
+        return { failure: partial(`the Resolution changed since the check and appending would now exceed the ${RESOLUTION_MAX_LENGTH}-character limit (current length ${current.length}, added ${next.length - current.length}); nothing was truncated`, 'over-limit') };
+      }
+      try {
+        // A PUT fallback with only { id, resolution } could replace the whole ticket.
+        await s.updateTicket(ticketId, { resolution: next }, { putFallback: false });
+      } catch (error) {
+        return {
+          failure: writeDefinitelyRejected(error)
+            ? partial(`updating the ticket failed: ${describeFailure(error)}`)
+            : partial(`updating the ticket failed without a definite answer (${httpStatusOnly(error)})`, 'unconfirmed', { before: current.length, expected: next.length }),
+        };
+      }
+      // Best-effort read-back, still under the lock. There is no version
+      // check on Tickets, so this can't stop a writer outside this process
+      // (Autotask UI, another integration or server) from racing the PATCH,
+      // but it does report when the saved value isn't what we wrote.
+      let verified: boolean | null = null;
+      let verifyWarning: string | undefined;
+      try {
+        const { ticket: after, status: afterStatus } = await s.getTicketWithStatus(ticketId);
+        if (after) {
+          verified = (after.resolution ?? '') === next;
+        } else {
+          // 404 is returned as null rather than thrown, so the status must be
+          // copied into the warning here or it is lost.
+          verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed: ${notFoundDetail(ticketId, afterStatus)}. resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
+        }
+      } catch (error) {
+        const status = vendorStatus(error);
+        this.logger.debug(`Resolution read-back for ticket ${ticketId} failed; result left unverified:`, { status });
+        verifyWarning = `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was written, but reading it back failed (${httpStatusOnly(error)}). resolutionVerified is unset. Do NOT create the time entry again. Wait and read the Resolution with autotask_get_ticket_details (fullDetails: true) to see whether the append landed.`;
+      }
+      return { next, verified, verifyWarning };
+    });
+    if ('failure' in outcome) return outcome.failure;
+    const { next, verified, verifyWarning } = outcome;
+    if (verified === false) {
+      return {
+        result: {
+          timeEntryId: id,
+          resolutionAppended: true,
+          resolutionVerified: false,
+          resolutionLength: next.length,
+          warning: `Time entry ${id} WAS created and the Resolution of ticket ${ticketId} was updated, but reading it back returned different text: someone else changed it at about the same time. Do NOT create the time entry again. Check the Resolution with autotask_get_ticket_details (fullDetails: true) and reconcile it manually if the summaryNotes or the other edit are missing.`,
+        },
+        message: `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId}, but the read-back did not match (concurrent edit?).`,
+      };
+    }
+    return {
+      result: {
+        timeEntryId: id,
+        resolutionAppended: true,
+        resolutionVerified: verified,
+        resolutionLength: next.length,
+        ...(verifyWarning && { warning: verifyWarning }),
+      },
+      message: verifyWarning
+        ? `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId}, but the verification read failed.`
+        : `${created}. Appended summaryNotes to the Resolution of ticket ${ticketId} (now ${next.length} characters).`,
+    };
+  }
+
+  /**
    * Call a tool with the given arguments
    */
   async callTool(name: string, rawArgs: Record<string, any>): Promise<McpToolResult> {
@@ -1870,7 +2112,8 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
-    this.logger.debug(`Calling tool: ${name}`, args);
+    // Argument names only: values can hold customer PII (a Resolution, notes, emails).
+    this.logger.debug(`Calling tool: ${name}`, { argNames: Object.keys(args ?? {}) });
 
     try {
       const handler = this.getDispatchTable().get(name);
