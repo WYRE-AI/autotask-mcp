@@ -616,7 +616,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         },
         dueDateTime: {
           type: 'string',
-          description: 'Due date and time in ISO 8601 format (e.g. 2026-03-15T17:00:00Z). Autotask REQUIRES this on every new ticket unless the ticket category (or the API user\'s default category) supplies a default due date and time — without it the API answers "dueDateTime is required".'
+          description: 'Due date and time in ISO 8601 format with an offset or Z (e.g. 2026-03-15T17:00:00+11:00). Must be after the current time: a past due date marks the new ticket overdue, so the server refuses it. Work out the date from the current time, not a fixed hour: outside business hours use the next business day (for work already completed, use the current time). Autotask REQUIRES this on every new ticket unless the ticket category (or the API user\'s default category) supplies a default due date and time — without it the API answers "dueDateTime is required".'
         },
         ticketCategory: {
           type: 'number',

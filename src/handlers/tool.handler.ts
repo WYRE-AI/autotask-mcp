@@ -105,6 +105,25 @@ const OPPORTUNITY_WRITABLE_FIELDS = [
   'userDefinedFields'
 ] as const;
 
+/** A new ticket's due date may lag the clock by this much (the model's clock and ours differ). */
+export const DUE_DATE_PAST_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * A new ticket must not be due in the past: Autotask accepts it and the ticket is overdue (SLA
+ * missed) from the moment it is created. Seen live: a ticket created at 10 pm with "today
+ * 5:00 pm". Unparseable values are left to Autotask, which reports them itself.
+ */
+export function assertDueDateNotPast(due: unknown, now: number = Date.now()): void {
+  if (typeof due !== 'string' || !due.trim()) return;
+  const t = Date.parse(due);
+  if (Number.isNaN(t) || t >= now - DUE_DATE_PAST_GRACE_MS) return;
+  throw new Error(
+    `dueDateTime ${due} is in the past (it is now ${new Date(now).toISOString()}), so the new ticket would be overdue ` +
+    'from the start. Nothing was created. Use a time after now: outside business hours the next business day, and for ' +
+    'work already completed, the current time.'
+  );
+}
+
 function buildTicketPayload(args: Record<string, any>): Record<string, any> {
   const payload: Record<string, any> = {};
   for (const field of TICKET_WRITABLE_FIELDS) {
@@ -1108,6 +1127,7 @@ export class AutotaskToolHandler {
       }],
       ['autotask_create_ticket', async (a) => {
         const payload = buildTicketPayload(a);
+        assertDueDateNotPast(payload.dueDateTime);
         await this.fillAssignedResourceRole(payload, a.assignedResourceRoleName);
         const id = await s.createTicket(payload);
         return { result: id, message: `Successfully created ticket with ID: ${id}` };
