@@ -40,6 +40,8 @@ export interface EnvironmentConfig {
     apiUrl?: string;
     /** Default Autotask resource to impersonate (AUTOTASK_IMPERSONATION_RESOURCE_ID). */
     impersonationResourceId?: number;
+    /** Queue for autotask_create_ticket when the caller omits queueID (AUTOTASK_DEFAULT_QUEUE_ID). */
+    defaultQueueId?: number;
   };
   server: {
     name: string;
@@ -106,6 +108,38 @@ export function parseImpersonationResourceId(
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed <= 0) {
     logger?.warn(`Ignoring invalid impersonation resource ID: ${JSON.stringify(raw)}`);
+    return undefined;
+  }
+  return parsed;
+}
+
+/**
+ * Parse AUTOTASK_DEFAULT_QUEUE_ID, the queue autotask_create_ticket uses when
+ * the caller gives no queueID. Unset or empty means no default. Anything else
+ * must be a positive integer written in digits. A malformed value is logged
+ * through `warn` (naming the setting) and ignored, so the server still starts
+ * and every other tool keeps working; tickets are then created without a
+ * default queue.
+ *
+ * @param raw - The setting's value, if any.
+ * @param warn - Where the warning goes (stderr by default: stdout is the MCP
+ *   channel in stdio mode).
+ */
+export function parseDefaultQueueId(
+  raw: string | undefined,
+  warn: (message: string) => void = (message) => console.error(`[WARN] ${message}`)
+): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const value = String(raw).trim();
+  if (value === '') return undefined;
+  const parsed = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) {
+    // The value itself is never logged: if a secret were pasted into this
+    // setting by mistake, the log must not show any of it.
+    warn(
+      'Invalid AUTOTASK_DEFAULT_QUEUE_ID: it must be a positive integer ' +
+        '(an Autotask queue ID, see autotask_list_queues). Ignoring it: autotask_create_ticket has no default queue.'
+    );
     return undefined;
   }
   return parsed;
@@ -187,12 +221,24 @@ export function loadEnvironmentConfig(): EnvironmentConfig {
     integrationCode?: string;
     apiUrl?: string;
     impersonationResourceId?: number;
+    defaultQueueId?: number;
   } = {};
   if (creds.username) autotaskConfig.username = creds.username;
   if (creds.secret) autotaskConfig.secret = creds.secret;
   if (creds.integrationCode) autotaskConfig.integrationCode = creds.integrationCode;
   if (creds.apiUrl) autotaskConfig.apiUrl = creds.apiUrl;
   if (creds.impersonationResourceId) autotaskConfig.impersonationResourceId = creds.impersonationResourceId;
+  // Env mode only: a queue ID belongs to one tenant. A malformed value is
+  // logged and ignored (no default queue). Gateway mode ignores the setting, so
+  // it is not parsed at all.
+  if (authMode === 'gateway') {
+    if (process.env.AUTOTASK_DEFAULT_QUEUE_ID?.trim()) {
+      stderrWarn.warn('AUTOTASK_DEFAULT_QUEUE_ID is ignored in gateway mode (queue IDs are tenant-specific).');
+    }
+  } else {
+    const defaultQueueId = parseDefaultQueueId(process.env.AUTOTASK_DEFAULT_QUEUE_ID, stderrWarn.warn);
+    if (defaultQueueId !== undefined) autotaskConfig.defaultQueueId = defaultQueueId;
+  }
 
   const transportType = (process.env.MCP_TRANSPORT as TransportType) || 'stdio';
   if (transportType !== 'stdio' && transportType !== 'http') {
@@ -429,6 +475,7 @@ When AUTH_MODE=gateway, credentials are injected by the MCP Gateway:
 
 === Common Options ===
   AUTOTASK_API_URL         - Autotask API base URL (auto-detected if not provided)
+  AUTOTASK_DEFAULT_QUEUE_ID - Env mode only. Queue ID that autotask_create_ticket uses when queueID is omitted (an explicit queueID always wins). Unset or empty means no default queue. A set value must be digits only and a positive safe integer; anything else is logged as a warning and ignored (no default queue).
   AUTH_MODE                - Authentication mode: env (default), gateway
   MCP_SERVER_NAME          - Server name (default: autotask-mcp)
   MCP_SERVER_VERSION       - Override the reported server version. Defaults to the version baked into the image's package.json at build time. Useful for stamping a custom build identifier.
