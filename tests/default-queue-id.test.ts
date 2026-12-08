@@ -82,6 +82,13 @@ describe('parseDefaultQueueId', () => {
     expect(parseDefaultQueueId(' 8 ')).toBe(8);
   });
 
+  test('a number (a Worker binding written as a JSON number) is accepted', () => {
+    expect(parseDefaultQueueId(12345)).toBe(12345);
+    const warn = jest.fn();
+    expect(parseDefaultQueueId(1.5, warn)).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
   test.each(['abc', '0', '-1', '1.5', '1e3', '0x10', '12abc', '+5', '99999999999999999999'])(
     'ignores %p with a warning naming the setting, instead of throwing',
     (raw) => {
