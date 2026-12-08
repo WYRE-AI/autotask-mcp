@@ -121,12 +121,12 @@ export function parseImpersonationResourceId(
  * and every other tool keeps working; tickets are then created without a
  * default queue.
  *
- * @param raw - The setting's value, if any.
+ * @param raw - The setting's value, if any (a Worker binding may be a number).
  * @param warn - Where the warning goes (stderr by default: stdout is the MCP
  *   channel in stdio mode).
  */
 export function parseDefaultQueueId(
-  raw: string | undefined,
+  raw: string | number | undefined,
   warn: (message: string) => void = (message) => console.error(`[WARN] ${message}`)
 ): number | undefined {
   if (raw === undefined || raw === null) return undefined;

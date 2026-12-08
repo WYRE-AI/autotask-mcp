@@ -45,7 +45,8 @@ export interface Env {
   AUTOTASK_INTEGRATION_CODE?: string;
   AUTOTASK_API_URL?: string;
   AUTOTASK_IMPERSONATION_RESOURCE_ID?: string;
-  AUTOTASK_DEFAULT_QUEUE_ID?: string;
+  // A Wrangler var written as a JSON number arrives as a number, not a string.
+  AUTOTASK_DEFAULT_QUEUE_ID?: string | number;
   AUTH_MODE?: string;
   LOG_LEVEL?: string;
   LOG_FORMAT?: string;
@@ -121,7 +122,8 @@ function getAppServer(env: Env): AutotaskMcpServer {
   // one tenant), so it is not parsed there.
   let defaultQueueId: number | undefined;
   if (env.AUTH_MODE === 'gateway') {
-    if (env.AUTOTASK_DEFAULT_QUEUE_ID?.trim()) {
+    // String() first: the binding may be a number, which has no trim().
+    if (String(env.AUTOTASK_DEFAULT_QUEUE_ID ?? '').trim()) {
       logger.warn('AUTOTASK_DEFAULT_QUEUE_ID is ignored in gateway mode (queue IDs are tenant-specific).');
     }
   } else {
