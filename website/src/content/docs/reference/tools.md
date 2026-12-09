@@ -46,7 +46,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
-| `autotask_search_projects` | Search for projects | `searchTerm`, `companyID`, `status` |
+| `autotask_search_projects` | Search for projects | `searchTerm`, `projectNumber`, `companyID`, `status` |
 | `autotask_create_project` | Create a new project | `projectName`, `companyID` (required), `startDate` |
 
 ## Resources
