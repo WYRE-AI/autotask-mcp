@@ -1044,13 +1044,17 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   // Project tools
   {
     name: 'autotask_search_projects',
-    description: 'Search for projects in Autotask. Returns 25 results per page by default. Use page parameter for more results.',
+    description: 'Search for projects in Autotask by name, project number, company, status or lead. Returns 25 results per page by default. Use page parameter for more results.',
     inputSchema: {
       type: 'object',
       properties: {
         searchTerm: {
           type: 'string',
-          description: 'Search term for project name'
+          description: 'Search term for project name (contains match). To find a project by its number (e.g. P20260101.0001), use projectNumber instead.'
+        },
+        projectNumber: {
+          type: 'string',
+          description: 'Filter by project number prefix (e.g. "P20260101.0001" for one project, or "P202601" for a month)'
         },
         companyID: {
           type: 'number',

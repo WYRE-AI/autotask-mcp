@@ -19,6 +19,7 @@ description: Example prompts for searching and managing projects and tasks.
   "items": [
     {
       "id": 5021,
+      "projectNumber": "P20240201.0003",
       "projectName": "Cloud Migration Phase 2",
       "status": 1,
       "startDate": "2024-02-01",
@@ -30,6 +31,7 @@ description: Example prompts for searching and managing projects and tasks.
     },
     {
       "id": 5018,
+      "projectNumber": "P20230901.0011",
       "projectName": "Email Migration to Office 365",
       "status": 5,
       "startDate": "2023-09-01",
@@ -43,6 +45,15 @@ description: Example prompts for searching and managing projects and tasks.
   "total": 2
 }
 ```
+
+### Find a project by its number
+
+**Prompt:**
+> "Find project P20240201.0003"
+
+**What happens:** The server calls `autotask_search_projects` with `projectNumber: "P20240201.0003"`.
+This is a prefix match, like `searchTerm` on `autotask_search_tickets`, so `projectNumber: "P202402"`
+returns every project created in February 2024. Search results include `projectNumber`.
 
 ### Find projects for a company
 

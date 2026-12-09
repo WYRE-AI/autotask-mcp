@@ -927,6 +927,9 @@ export class AutotaskService {
       if (o.searchTerm) {
         filters.push({ op: 'contains', field: 'projectName', value: o.searchTerm });
       }
+      if (typeof o.projectNumber === 'string' && o.projectNumber.trim() !== '') {
+        filters.push({ op: 'beginsWith', field: 'projectNumber', value: o.projectNumber.trim() });
+      }
       mergeFilterEscapeHatch(filters, options.filter);
 
       const { items: projects } = await this.queryPage<AutotaskProject>(

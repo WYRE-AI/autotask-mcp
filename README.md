@@ -458,7 +458,7 @@ The server provides 102 tools for interacting with Autotask:
 - `autotask_search_billing_item_approval_levels` - Search multi-level approval records for time entries
 
 #### Project Operations
-- `autotask_search_projects` - Search projects with filters
+- `autotask_search_projects` - Search projects by name, project number (prefix), company, status or lead
 - `autotask_create_project` - Create new project
 
 #### Resource Operations

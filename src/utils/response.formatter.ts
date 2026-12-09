@@ -36,7 +36,7 @@ const SUMMARY_FIELDS: Record<EntityType, string[]> = {
   ticketCharges: ['id', 'ticketID', 'name', 'description', 'chargeType', 'unitQuantity', 'unitPrice', 'unitCost', 'billableToAccount', 'datePurchased', 'productID', 'billingCodeID', 'status'],
   companies: ['id', 'companyName', 'isActive', 'phone', 'city', 'state', 'companyType', 'classification'],
   contacts: ['id', 'firstName', 'lastName', 'emailAddress', 'companyID'],
-  projects: ['id', 'projectName', 'status', 'companyID', 'projectLeadResourceID', 'startDate', 'endDate'],
+  projects: ['id', 'projectNumber', 'projectName', 'status', 'companyID', 'projectLeadResourceID', 'startDate', 'endDate'],
   tasks: ['id', 'title', 'status', 'projectID', 'assignedResourceID', 'percentComplete'],
   resources: ['id', 'firstName', 'lastName', 'email', 'isActive'],
   billingItems: ['id', 'itemName', 'companyID', 'ticketID', 'projectID', 'postedDate', 'totalAmount', 'invoiceID', 'billingItemType'],

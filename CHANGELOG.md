@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- **Project number search** (#296). `autotask_search_projects` takes an optional `projectNumber` (prefix match on `projectNumber`, e.g. `P20260101.0001`), like the ticket-number search on `autotask_search_tickets`. Compact project results now include `projectNumber`.
+
 ### Documentation
 
 - **Impersonation docs** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). The README's acting-user section now has:
