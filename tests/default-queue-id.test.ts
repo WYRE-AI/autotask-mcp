@@ -89,6 +89,25 @@ describe('parseDefaultQueueId', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  test('a number is checked as the number that arrives: 1e3 is 1000', () => {
+    const warn = jest.fn();
+    expect(parseDefaultQueueId(1e3, warn)).toBe(1000);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53])('refuses the number %p with a warning', (raw) => {
+    const warn = jest.fn();
+    expect(parseDefaultQueueId(raw, warn)).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([[[12345]], [true], [{}], [['12345']]])('refuses a non-string, non-number binding %p with a warning', (raw) => {
+    const warn = jest.fn();
+    expect(parseDefaultQueueId(raw, warn)).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toMatch(/Invalid AUTOTASK_DEFAULT_QUEUE_ID/);
+  });
+
   test.each(['abc', '0', '-1', '1.5', '1e3', '0x10', '12abc', '+5', '99999999999999999999'])(
     'ignores %p with a warning naming the setting, instead of throwing',
     (raw) => {
