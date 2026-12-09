@@ -472,8 +472,10 @@ The server provides 102 tools for interacting with Autotask:
 #### Attachment Operations
 - `autotask_get_ticket_attachment` - Get ticket attachment
 - `autotask_search_ticket_attachments` - Search ticket attachments
-- `autotask_get_ticket_note_attachment` - Get an attachment on a ticket note (e.g. a pasted screenshot)
-- `autotask_search_ticket_note_attachments` - Search attachments on a ticket note
+- `autotask_get_ticket_note_attachment` - Get a file uploaded as an attachment to a ticket note
+- `autotask_search_ticket_note_attachments` - Search files uploaded as attachments to a ticket note
+
+> **Inline (pasted) note images can't be retrieved.** Autotask's REST API returns only the plain-text version of a Rich Text note, and images pasted into a note's body get no attachment record. `autotask_search_ticket_notes` marks notes whose text comes back empty with `contentMayBeInlineOnly: true`; open those in the Autotask UI. See Autotask's [Rich Text field notes](https://www.autotask.net/help/developerhelp/Content/APIs/REST/Entities/_EntitiesOverview.htm).
 
 #### Financial Operations
 - `autotask_get_expense_report` / `autotask_search_expense_reports` / `autotask_create_expense_report`

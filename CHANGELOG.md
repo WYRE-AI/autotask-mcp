@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Inline note images** (#316). The note-attachment tool descriptions and docs no longer claim that images pasted into a note are reachable. Autotask's REST API returns only the plain text of a Rich Text note, and pasted images get no attachment record. `autotask_search_ticket_notes` now adds `contentMayBeInlineOnly: true` to notes whose `description` is empty or whitespace-only, with no extra API calls.
+
 ### Documentation
 
 - **Impersonation docs** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). The README's acting-user section now has:

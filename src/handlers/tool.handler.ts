@@ -46,6 +46,20 @@ function normalizeCompanyIdAlias(args: Record<string, any>): Record<string, any>
 
 // Fields accepted by autotask_create_ticket / autotask_update_ticket.
 // Keep this list in sync with the tool definitions in tool.definitions.ts.
+/**
+ * Autotask's REST API returns only the plain-text version of a Rich Text
+ * note, and creates no attachment record for images pasted into the note body
+ * (#316). A note whose `description` is empty or whitespace-only may therefore
+ * still carry inline images that only the Autotask UI can show. Flag those
+ * notes so an agent doesn't read them as "no data". No extra API calls.
+ */
+export function flagInlineOnlyNotes<T extends { description?: unknown }>(notes: T[]): T[] {
+  return notes.map(note => {
+    const text = typeof note?.description === 'string' ? note.description : '';
+    return text.trim() === '' ? { ...note, contentMayBeInlineOnly: true } : note;
+  });
+}
+
 const TICKET_WRITABLE_FIELDS = [
   'companyID',
   'title',
@@ -1417,7 +1431,8 @@ export class AutotaskToolHandler {
         const r = await s.getTicketNote(a.ticketId, a.noteId); return { result: r, message: 'Ticket note retrieved successfully' };
       }],
       ['autotask_search_ticket_notes', async (a) => {
-        const r = await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} ticket notes` };
+        const r = flagInlineOnlyNotes(await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }));
+        return { result: r, message: `Found ${r.length} ticket notes` };
       }],
       ['autotask_create_ticket_note', async (a) => {
         if (a.noteType === undefined || a.noteType === null) {
