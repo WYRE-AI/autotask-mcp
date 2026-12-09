@@ -126,22 +126,31 @@ export function parseImpersonationResourceId(
  *   channel in stdio mode).
  */
 export function parseDefaultQueueId(
-  raw: string | number | undefined,
+  raw: unknown,
   warn: (message: string) => void = (message) => console.error(`[WARN] ${message}`)
 ): number | undefined {
   if (raw === undefined || raw === null) return undefined;
-  const value = String(raw).trim();
-  if (value === '') return undefined;
-  const parsed = Number(value);
-  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) {
-    // The value itself is never logged: if a secret were pasted into this
-    // setting by mistake, the log must not show any of it.
+  // The value itself is never logged: if a secret were pasted into this
+  // setting by mistake, the log must not show any of it.
+  const invalid = (): undefined => {
     warn(
       'Invalid AUTOTASK_DEFAULT_QUEUE_ID: it must be a positive integer ' +
         '(an Autotask queue ID, see autotask_list_queues). Ignoring it: autotask_create_ticket has no default queue.'
     );
     return undefined;
+  };
+  // A Worker binding can arrive as a number. It is checked as the number that
+  // arrives (a binding written as 1e3 is the number 1000), not via its string form.
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : invalid();
   }
+  // Any other non-string type (array, boolean, object) is refused: String([12345])
+  // would otherwise pass the digits-only check.
+  if (typeof raw !== 'string') return invalid();
+  const value = raw.trim();
+  if (value === '') return undefined;
+  const parsed = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(parsed) || parsed <= 0) return invalid();
   return parsed;
 }
 
