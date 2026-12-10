@@ -77,6 +77,7 @@ See [Installation](#installation) for Docker and from-source methods.
 - [API Reference](#api-reference)
 - [ID-to-Name Mapping](#id-to-name-mapping)
 - [HTTP Transport](#http-transport)
+- [MCP Events (preview)](#mcp-events-preview)
 - [Docker Deployment](#docker-deployment)
 - [Migration Guide](docs/MIGRATION_GUIDE.md)
 - [Development](#development)
@@ -584,6 +585,14 @@ The HTTP transport exposes:
 - `GET /health` — Unauthenticated health check (returns `{"status":"ok"}`). Does not read credentials.
 
 Clients must send requests to `/mcp` with `Accept: application/json, text/event-stream` headers per the MCP Streamable HTTP specification.
+
+## MCP Events (preview)
+
+`ticket.created` fires when a ticket is created in Autotask. It is served only to the Conduit gateway over the existing HTTP `/mcp` endpoint, authenticated by `X-Gateway-S2S`. Polling uses the read-only `Tickets/query` operation. Expect a delivery delay of about 30 seconds to 2 minutes.
+
+The optional `priority` and `companyId` arguments each accept an integer ID or a list of IDs. A ticket can match any ID within each list and must match every supplied argument. The payload contains `ticketId` and `createdAt`, with `ticketNumber`, `title`, `priority`, `company`, `status`, and `queueId` when available.
+
+MCP Events are unavailable over stdio and in the Cloudflare Worker build. See the [MCP Events reference](https://wyre-ai.github.io/autotask-mcp/reference/events/) for the request and cursor contract.
 
 ## Docker Deployment
 
