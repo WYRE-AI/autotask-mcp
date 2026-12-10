@@ -515,6 +515,26 @@ export class AutotaskService {
     }
   }
 
+  async queryTicketsCreatedSince(opts: {
+    since: string;
+    priorityIds?: number[];
+    companyIds?: number[];
+    limit: number;
+  }): Promise<{ items: AutotaskTicket[]; complete: boolean }> {
+    const http = await this.ensureClient();
+    const filters: QueryFilter[] = [{ op: 'gte', field: 'createDate', value: opts.since }];
+    for (const [field, values] of [['priority', opts.priorityIds], ['companyID', opts.companyIds]] as const) {
+      if (values?.length === 1) filters.push({ op: 'eq', field, value: values[0] });
+      else if (values?.length) filters.push({ op: 'in', field, value: values });
+    }
+    const rows = await http.query<AutotaskTicket>('Tickets', filters, {
+      maxRecords: opts.limit + 1,
+      includeFields: ['id', 'ticketNumber', 'title', 'priority', 'companyID', 'status', 'queueID', 'createDate'],
+    });
+    this.logger.debug(`Ticket creation query returned ${rows.length} rows`);
+    return { items: rows.slice(0, opts.limit), complete: rows.length <= opts.limit };
+  }
+
   async searchTickets(options: AutotaskQueryOptionsExtended = {}): Promise<AutotaskTicket[]> {
     const http = await this.ensureClient();
     try {

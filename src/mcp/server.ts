@@ -19,6 +19,9 @@ import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server
 import { toNodeHandler } from '@modelcontextprotocol/node';
 
 import { createServer, IncomingMessage, ServerResponse, Server as HttpServer } from 'node:http';
+import { createAutotaskEventsHandler } from '../events/index.js';
+import { isEventsRequestHeader } from '../vendor/mcp-events-kit/index.js';
+import { readEventsBody, writeEventsError } from './events-http.js';
 import { AutotaskService } from '../services/autotask.service.js';
 import { Logger } from '../utils/logger.js';
 import { McpServerConfig } from '../types/mcp.js';
@@ -412,6 +415,22 @@ export class AutotaskMcpServer {
     process.exit(1);
   }
 
+  private buildEventsService(credentials?: GatewayCredentials): AutotaskService {
+    if (!credentials) return this.autotaskService;
+
+    const { username, secret, integrationCode, apiUrl } = credentials;
+    return new AutotaskService({
+      name: this.config.name,
+      version: this.config.version,
+      autotask: {
+        ...(username && { username }),
+        ...(secret && { secret }),
+        ...(integrationCode && { integrationCode }),
+        ...(apiUrl && { apiUrl }),
+      },
+    }, this.logger);
+  }
+
   /**
    * Start with HTTP Streamable transport.
    * Refuses to listen without a usable CONDUIT_S2S_SECRET unless
@@ -422,6 +441,9 @@ export class AutotaskMcpServer {
   private async startHttpTransport(): Promise<void> {
     const port = this.envConfig?.transport?.port ?? 8080;
     const s2sSecret = this.resolveHttpS2sSecret();
+    const eventsHandler = s2sSecret
+      ? createAutotaskEventsHandler({ s2sSubkey: s2sSecret, logger: this.logger })
+      : undefined;
     const listen = resolveHttpListenHost({
       s2sSecret,
       configuredHost: this.envConfig?.transport?.host,
@@ -527,20 +549,38 @@ export class AutotaskMcpServer {
         // request — a cross-tenant leak. Reject explicitly instead. The
         // factory re-reads the same headers from ctx.requestInfo to build the
         // per-request, tenant-isolated AutotaskService.
-        if (isGatewayMode) {
-          const credentials = parseCredentialsFromHeaders(req.headers as Record<string, string | string[] | undefined>);
-          if (!credentials.username || !credentials.secret || !credentials.integrationCode) {
-            res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({
-              jsonrpc: '2.0',
-              error: {
-                code: -32001,
-                message: 'Unauthorized: missing required gateway credentials (X-API-Key, X-API-Secret, X-Integration-Code)',
-              },
-              id: null,
-            }));
-            return;
-          }
+        const credentials = isGatewayMode ? parseCredentialsFromHeaders(req.headers) : undefined;
+        if (isGatewayMode && (!credentials?.username || !credentials.secret || !credentials.integrationCode)) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            error: {
+              code: -32001,
+              message: 'Unauthorized: missing required gateway credentials (X-API-Key, X-API-Secret, X-Integration-Code)',
+            },
+            id: null,
+          }));
+          return;
+        }
+
+        if (eventsHandler && req.method === 'POST' && isEventsRequestHeader(readHeader(req.headers['mcp-method']))) {
+          void (async () => {
+            const parsed = await readEventsBody(req, res);
+            if (!parsed) return;
+            const service = this.buildEventsService(credentials);
+            const result = await eventsHandler.handleJsonRpc(parsed.body, req.headers, service);
+            if (result === null) {
+              await nodeMcpHandler(req as unknown as Parameters<typeof nodeMcpHandler>[0], res, parsed.body);
+              return;
+            }
+            const body = JSON.stringify(result.body);
+            res.writeHead(result.status, { 'Content-Type': 'application/json' });
+            res.end(body);
+          })().catch(() => {
+            this.logger.error('MCP events HTTP error');
+            if (!res.headersSent) writeEventsError(res, 500, -32603, 'Internal error');
+          });
+          return;
         }
 
         // Delegate to the dual-era handler. Legacy (2025) traffic is served

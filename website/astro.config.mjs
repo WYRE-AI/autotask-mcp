@@ -34,6 +34,7 @@ export default defineConfig({
 					label: 'Reference',
 					items: [
 						{ label: 'Tools', slug: 'reference/tools' },
+						{ label: 'MCP Events', slug: 'reference/events' },
 						{ label: 'Resources', slug: 'reference/resources' },
 						{ label: 'Transports', slug: 'reference/transports' },
 						{ label: 'Impersonation', slug: 'reference/impersonation' },
