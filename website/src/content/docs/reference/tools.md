@@ -77,7 +77,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 |------|-------------|----------------|
 | `autotask_get_company_note` | Get a specific company note | `companyId`, `noteId` (both required) |
 | `autotask_search_company_notes` | Search notes on a company | `companyId` (required) |
-| `autotask_create_company_note` | Add a note to a company | `companyId`, `title`, `description` (all required) |
+| `autotask_create_company_note` | Add a note to a company | `companyID`, `description`, `actionType`, `assignedResourceID` (required); `title`, `startDateTime`, `endDateTime` (both times default to now) |
 
 ## Attachments
 

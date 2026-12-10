@@ -1921,7 +1921,19 @@ export class AutotaskService {
     return this.searchNotesImpl('accountId', companyId, opts);
   }
   async createCompanyNote(companyId: number, note: Partial<AutotaskCompanyNote>): Promise<number> {
-    return this.createNoteImpl('accountId', companyId, note as Record<string, any>);
+    // CompanyNotes is not shaped like TicketNotes/ProjectNotes. Its text fields
+    // are `name` (128) and `note` (32000), not `title`/`description`, and
+    // startDateTime/endDateTime are required. Accept the ticket-note spellings
+    // callers already use, and default both times to now (a plain note has
+    // start == end).
+    const { title, description, ...rest } = note as Record<string, any>;
+    const body: Record<string, any> = { ...rest };
+    if (body.name === undefined && title !== undefined) body.name = title;
+    if (body.note === undefined && description !== undefined) body.note = description;
+    const start = body.startDateTime ?? new Date().toISOString();
+    body.startDateTime = start;
+    body.endDateTime = body.endDateTime ?? start;
+    return this.createNoteImpl('accountId', companyId, body);
   }
 
   // =====================================================

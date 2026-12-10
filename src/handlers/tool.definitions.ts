@@ -1523,18 +1523,30 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         },
         title: {
           type: 'string',
-          description: 'Note title'
+          description: 'Note title (sent as the CompanyNotes `name` field, max 128 characters)'
         },
         description: {
           type: 'string',
-          description: 'Note content'
+          description: 'Note content (sent as the CompanyNotes `note` field)'
         },
         actionType: {
           type: 'number',
-          description: 'Action type for the note'
+          description: 'Action type picklist ID. Tenant-specific — use autotask_get_field_info with entityType "CompanyNotes" and fieldName "actionType" to discover valid IDs.'
+        },
+        assignedResourceID: {
+          type: 'number',
+          description: 'Resource (user) the note is assigned to. Use autotask_search_resources to find the ID.'
+        },
+        startDateTime: {
+          type: 'string',
+          description: 'ISO 8601 start date-time. Defaults to now.'
+        },
+        endDateTime: {
+          type: 'string',
+          description: 'ISO 8601 end date-time. Defaults to startDateTime.'
         }
       },
-      required: ['companyID', 'description']
+      required: ['companyID', 'description', 'actionType', 'assignedResourceID']
     }
   },
 
