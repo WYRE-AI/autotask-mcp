@@ -1248,7 +1248,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   },
   {
     name: 'autotask_search_ticket_notes',
-    description: 'Search for notes on a specific ticket. Iterating across many tickets trips Autotask\'s per-integration API threshold — scope the parent list first.',
+    description: 'Search for notes on a specific ticket. `description` is the plain-text version of the note: Autotask\'s REST API does not return Rich Text or inline (pasted) images. A note whose `description` is empty or whitespace-only is returned with `contentMayBeInlineOnly: true`, meaning its content may be inline images that are only visible in the Autotask UI; do not treat it as "no data". Iterating across many tickets trips Autotask\'s per-integration API threshold — scope the parent list first.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1619,7 +1619,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   },
   {
     name: 'autotask_search_ticket_note_attachments',
-    description: 'Search for attachments on a specific ticket note — use this when autotask_search_ticket_notes returns a note with an empty or unhelpful `description`, since the real content is often a pasted image or file living on the note rather than in its text. Each note triggers a separate query — scope the parent note list before iterating.',
+    description: 'Search for files uploaded as attachments to a specific ticket note. Only uploaded attachments are listed: Autotask\'s REST API returns only the plain text of a Rich Text note, so images pasted inline into the note body have no attachment record and cannot be retrieved by any tool. A note with an empty `description` (flagged `contentMayBeInlineOnly: true` by autotask_search_ticket_notes) may still hold inline images that are only visible in the Autotask UI. Each note triggers a separate query — scope the parent note list before iterating.',
     inputSchema: {
       type: 'object',
       properties: {
