@@ -829,6 +829,19 @@ export class AutotaskHttpClient {
   /**
    * GET /{Entity}/{id} — returns the entity, or null on 404.
    */
+  /** Like get(), but reports a swallowed HTTP 404 as `status: 404`. */
+  async getWithStatus<T>(entity: string, id: number): Promise<{ ticket: T | null; status?: number }> {
+    try {
+      const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`);
+      return { ticket: ((res as any)?.item ?? (res as any)) || null };
+    } catch (err) {
+      // Numeric status only: a message that merely mentions "HTTP 404" (e.g.
+      // in vendor detail) must keep its real status.
+      if ((err as { status?: number })?.status === 404) return { ticket: null, status: 404 };
+      throw err;
+    }
+  }
+
   async get<T>(entity: string, id: number): Promise<T | null> {
     try {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`);

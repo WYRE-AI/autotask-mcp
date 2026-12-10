@@ -447,9 +447,10 @@ The server provides 102 tools for interacting with Autotask:
 - `autotask_search_tickets` - Search tickets with filters
 - `autotask_get_ticket_details` - Get a ticket by ID: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs), recent notes and the full record (`fullDetails: true` for untruncated text and all UDFs)
 - `autotask_create_ticket` - Create new ticket
+- `autotask_update_ticket` - Update a ticket; `resolution` replaces the whole Resolution field (max 32000 characters)
 
 #### Time Entry Operations
-- `autotask_create_time_entry` - Log time entry
+- `autotask_create_time_entry` - Log time entry; `appendToResolution: true` (ticket entries only) also appends `summaryNotes` to the ticket's Resolution, like the Autotask UI checkbox. Appends to one ticket (and `autotask_update_ticket` calls that set `resolution`) are serialized per API user within a single server process only. Autotask has no version check on tickets, so a concurrent edit in the Autotask UI, another integration, another API user or another server instance between the reread and the PATCH can still be lost; the append reads the Resolution back after writing and returns `resolutionVerified: false` with a warning when it doesn't match. `autotask_update_ticket` never falls back to PUT when it sets `resolution` (a partial PUT can clear other ticket fields). If the Resolution write can't be confirmed (network error, timeout, 5xx), the result sets `resolutionWriteUnconfirmed: true` with the before and expected lengths. Wait briefly, then read the Resolution: do nothing if it matches the expected result; if it is still unchanged, wait and read again before deciding whether to append, because a delayed first write can still land and overwrite a newer Resolution (the process-local lock is already released); reconcile manually otherwise
 - `autotask_search_time_entries` - Search time entries with filters (resource, ticket, task, date range); each entry includes `summaryNotes` and `internalNotes`
 
 #### Billing Items (Approve and Post Workflow)
