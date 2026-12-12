@@ -46,6 +46,20 @@ function normalizeCompanyIdAlias(args: Record<string, any>): Record<string, any>
 
 // Fields accepted by autotask_create_ticket / autotask_update_ticket.
 // Keep this list in sync with the tool definitions in tool.definitions.ts.
+/**
+ * Autotask's REST API returns only the plain-text version of a Rich Text
+ * note, and creates no attachment record for images pasted into the note body
+ * (#316). A note whose `description` is empty or whitespace-only may therefore
+ * still carry inline images that only the Autotask UI can show. Flag those
+ * notes so an agent doesn't read them as "no data". No extra API calls.
+ */
+export function flagInlineOnlyNotes<T extends { description?: unknown }>(notes: T[]): T[] {
+  return notes.map(note => {
+    const text = typeof note?.description === 'string' ? note.description : '';
+    return text.trim() === '' ? { ...note, contentMayBeInlineOnly: true } : note;
+  });
+}
+
 const TICKET_WRITABLE_FIELDS = [
   'companyID',
   'title',
@@ -104,6 +118,25 @@ const OPPORTUNITY_WRITABLE_FIELDS = [
   'totalAmountMonths',
   'userDefinedFields'
 ] as const;
+
+/** A new ticket's due date may lag the clock by this much (the model's clock and ours differ). */
+export const DUE_DATE_PAST_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * A new ticket must not be due in the past: Autotask accepts it and the ticket is overdue (SLA
+ * missed) from the moment it is created. Seen live: a ticket created at 10 pm with "today
+ * 5:00 pm". Unparseable values are left to Autotask, which reports them itself.
+ */
+export function assertDueDateNotPast(due: unknown, now: number = Date.now()): void {
+  if (typeof due !== 'string' || !due.trim()) return;
+  const t = Date.parse(due);
+  if (Number.isNaN(t) || t >= now - DUE_DATE_PAST_GRACE_MS) return;
+  throw new Error(
+    `dueDateTime ${due} is in the past (it is now ${new Date(now).toISOString()}), so the new ticket would be overdue ` +
+    'from the start. Nothing was created. Use a time after now: outside business hours the next business day, and for ' +
+    'work already completed, the current time.'
+  );
+}
 
 function buildTicketPayload(args: Record<string, any>): Record<string, any> {
   const payload: Record<string, any> = {};
@@ -1115,6 +1148,7 @@ export class AutotaskToolHandler {
       }],
       ['autotask_create_ticket', async (a) => {
         const payload = buildTicketPayload(a);
+        assertDueDateNotPast(payload.dueDateTime);
         // AUTOTASK_DEFAULT_QUEUE_ID (env mode): only when the caller gave no
         // queueID at all. An explicit queueID, including null, always wins.
         const usedDefaultQueue = payload.queueID === undefined && this.defaultQueueId !== undefined;
@@ -1433,7 +1467,8 @@ export class AutotaskToolHandler {
         const r = await s.getTicketNote(a.ticketId, a.noteId); return { result: r, message: 'Ticket note retrieved successfully' };
       }],
       ['autotask_search_ticket_notes', async (a) => {
-        const r = await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} ticket notes` };
+        const r = flagInlineOnlyNotes(await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }));
+        return { result: r, message: `Found ${r.length} ticket notes` };
       }],
       ['autotask_create_ticket_note', async (a) => {
         if (a.noteType === undefined || a.noteType === null) {
@@ -1960,7 +1995,7 @@ export class AutotaskToolHandler {
           retry_after_seconds: error.retryAfterSeconds,
           tool: name,
           // Belt-and-suspenders for LLM clients that don't parse error_type.
-          instruction: 'Do not retry this call. Ask the user to narrow the query (e.g. filter by date range, company, or ticket ID) before issuing another Autotask request.',
+          instruction: 'Do not retry this call immediately or in a loop. Wait at least retry_after_seconds before trying again, and ask the user whether to narrow the query (e.g. filter by date range, company, or ticket ID).',
         });
       }
       return errorToolResult({
