@@ -59,7 +59,7 @@ const baseTicket = {
   description: 'The printer is offline',
   status: 1,
   priority: 2,
-  dueDateTime: '2026-12-01T05:00:00Z',
+  dueDateTime: '2099-12-01T05:00:00Z',
 };
 
 beforeEach(() => {
