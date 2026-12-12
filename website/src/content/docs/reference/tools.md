@@ -60,7 +60,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_get_ticket_note` | Get a specific ticket note | `ticketId`, `noteId` (both required) |
-| `autotask_search_ticket_notes` | Search notes on a ticket | `ticketId` (required) |
+| `autotask_search_ticket_notes` | Search notes on a ticket (plain text only; empty notes are flagged `contentMayBeInlineOnly: true`) | `ticketId` (required) |
 | `autotask_create_ticket_note` | Add a note to a ticket | `ticketId`, `title`, `description` (all required) |
 
 ## Project Notes
@@ -85,7 +85,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 |------|-------------|----------------|
 | `autotask_get_ticket_attachment` | Get a ticket attachment | `ticketId`, `attachmentId` (both required) |
 | `autotask_search_ticket_attachments` | Search attachments on a ticket | `ticketId` (required) |
-| `autotask_get_ticket_note_attachment` | Get an attachment on a ticket note (e.g. a pasted screenshot) | `ticketNoteId`, `attachmentId` (both required) |
+| `autotask_get_ticket_note_attachment` | Get a file uploaded as an attachment to a ticket note (inline pasted images are not retrievable) | `ticketNoteId`, `attachmentId` (both required) |
 | `autotask_search_ticket_note_attachments` | Search attachments on a ticket note | `ticketNoteId` (required) |
 
 ## Financial
