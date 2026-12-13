@@ -203,6 +203,24 @@ describe('Worker AUTOTASK_DEFAULT_QUEUE_ID handling', () => {
     expect((body.result?.tools ?? []).length).toBeGreaterThan(10);
   });
 
+  it.each([
+    ['an object with a non-callable toString', { toString: 1 }],
+    ['an object with no prototype', Object.create(null)],
+  ])('gateway mode serves requests when the binding is %s (it is ignored, not stringified)', async (_name, binding) => {
+    const w = freshWorker();
+    const res = await w.fetch(
+      new Request('http://worker.local/mcp', {
+        method: 'POST',
+        headers: { ...MCP_HEADERS, ...gatewayHeaders },
+        body: JSON.stringify(listTools),
+      }),
+      { AUTH_MODE: 'gateway', AUTOTASK_DEFAULT_QUEUE_ID: binding as unknown as number }
+    );
+    expect(res.status).toBe(200);
+    const body = await mcpBody<{ result?: { tools?: unknown[] } }>(res);
+    expect((body.result?.tools ?? []).length).toBeGreaterThan(10);
+  });
+
   it('env mode serves requests when the binding is a JSON number', async () => {
     const w = freshWorker();
     const res = await w.fetch(
