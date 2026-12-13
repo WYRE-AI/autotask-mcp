@@ -164,6 +164,11 @@ export interface CreatedTicketSummary {
   error?: string;
 }
 
+/** How the create read-back shows a queue whose picklist label was not read. */
+export function queueIdFallback(queueID: number): string {
+  return `queue ${queueID}`;
+}
+
 /**
  * The autotask_create_ticket success message. It is composed from the ticket
  * number (system-generated), the ID and the queue and status picklist labels.
@@ -179,9 +184,12 @@ export function createdTicketMessage(
   const { defaultQueueUsed = false, defaultQueueId } = opts;
   const defaultQueueNote = `the default queue${defaultQueueId !== undefined ? ` (queueID ${defaultQueueId})` : ''}`;
   if (created.ticketNumber) {
-    const where = created.queue
-      ? ` in ${created.queue}${defaultQueueUsed ? ' (default queue)' : ''}`
-      : defaultQueueUsed ? ` in ${defaultQueueNote}` : '';
+    // A queue still shown by ID (the label lookup failed or timed out) is not a label.
+    const queueLabelResolved = !!created.queue &&
+      !(created.queueID !== undefined && created.queue === queueIdFallback(created.queueID));
+    const where = defaultQueueUsed
+      ? (queueLabelResolved ? ` in ${created.queue} (default queue)` : ` in ${defaultQueueNote}`)
+      : (created.queue ? ` in ${created.queue}` : '');
     return `Created ticket ${created.ticketNumber} (ID ${created.id})${where}` +
       `${created.status ? `, status ${created.status}` : ''}`;
   }
@@ -473,7 +481,7 @@ export class AutotaskToolHandler {
     const statusID = typeof ticket.status === 'number' ? ticket.status : undefined;
     if (queueID !== undefined) {
       out.queueID = queueID;
-      out.queue = `queue ${queueID}`;
+      out.queue = queueIdFallback(queueID);
     }
     if (statusID !== undefined) {
       out.statusID = statusID;

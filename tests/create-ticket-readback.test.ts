@@ -256,6 +256,17 @@ describe('createdTicketMessage', () => {
       .toBe('Created ticket T20260101.0001 (ID 12345) in Service Desk (default queue), status New');
   });
 
+  test('with the flag and the queue label unresolved it names the default queue ID', () => {
+    const labelsFailed = { ...read, queue: 'queue 8', status: '#1', error: 'labels timed out' };
+    expect(createdTicketMessage(labelsFailed, { defaultQueueUsed: true, defaultQueueId: 8 }))
+      .toBe('Created ticket T20260101.0001 (ID 12345) in the default queue (queueID 8), status #1');
+  });
+
+  test('without the flag an unresolved queue label is shown by ID', () => {
+    expect(createdTicketMessage({ ...read, queue: 'queue 8', status: '#1' }))
+      .toBe('Created ticket T20260101.0001 (ID 12345) in queue 8, status #1');
+  });
+
   test('with the flag and no read-back it names the default queue ID', () => {
     expect(createdTicketMessage({ id: 12345, error: 'timed out' }, { defaultQueueUsed: true, defaultQueueId: 8 }))
       .toBe('Created ticket with ID 12345 in the default queue (queueID 8); the ticket number could not be read back (timed out)');
