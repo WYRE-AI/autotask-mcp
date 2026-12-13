@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- **Node.js 22 or later.** `engines.node` is now `>=22.0.0` (was `>=20.0.0`; Node 20 is end of life, and several dependencies already require 22). CI tests on Node 22.x and 26.x; the Docker image already runs on Node 26.
+
 ### Added
 
 - **`autotask_get_contracts_recurring_lines`: the recurring-lines roll-up for many contracts in one call.** Give `contractIDs` (up to 100) or a `companyID` (its In Effect contracts, up to 100). Each contract is priced exactly as `autotask_get_contract_recurring_lines` prices it and keeps its own `monthlyTotal`, `monthlyCost`, `lines` and `unresolvedPeriodTypes`, with `lineCount`; the result adds the grand totals, `contractCount`, the combined `unresolvedPeriodTypes` and `notFound` (requested IDs Autotask did not return). Contracts sort by monthly total. `includeLines: false` returns totals only. Contracts, contract service and bundle lines, active unit rows, catalog services and bundles, and company names are each read once with an `in` filter (catalog and names only for what is not cached), so 50 contracts cost about eight requests instead of five or more per contract. More than 5,000 rows of one entity is refused rather than cut short. `autotask_get_contract_recurring_lines` is unchanged; it now shares the pricing code.
