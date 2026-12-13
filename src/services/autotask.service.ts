@@ -15,6 +15,7 @@ import {
   AutotaskContractServiceBundleUnit,
   AutotaskContractRecurringLine,
   AutotaskContractRecurringLines,
+  AutotaskContractsRecurringLines,
   AutotaskCompany,
   AutotaskContact,
   AutotaskTicket,
@@ -135,6 +136,13 @@ function ticketSearchWords(value: unknown, param: string): string[] {
  * `if (options.X !== undefined) filters.push({ op: 'eq', field: 'X', value: options.X })`
  * pattern that was previously duplicated across every search method.
  */
+/** Contracts per autotask_get_contracts_recurring_lines call; also bounds each `in` filter. */
+const RECURRING_LINES_MAX_CONTRACTS = 100;
+/** Rows read per entity in one multi-contract roll-up; more means too many contracts at once. */
+const RECURRING_LINES_MAX_ROWS = 5000;
+/** Values per `in` filter when filling the catalog caches. */
+const IN_FILTER_CHUNK = 400;
+
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -1475,10 +1483,8 @@ export class AutotaskService {
     const bundleLines = await this.searchContractServiceBundles({ contractID: options.contractID, pageSize: 500 });
     const bundleUnits = await this.searchContractServiceBundleUnits({ contractID: options.contractID, activeOn, pageSize: 500 });
 
-    const periodLabels = await this.servicePeriodLabels();
-    const unresolved = new Set<number>();
-    const lines: AutotaskContractRecurringLine[] = [];
 
+    const periodLabels = await this.servicePeriodLabels();
     const serviceById = new Map<number, AutotaskContractService>();
     for (const l of serviceLines) if (l.id != null) serviceById.set(l.id, l);
     const bundleById = new Map<number, AutotaskContractServiceBundle>();
@@ -1497,6 +1503,125 @@ export class AutotaskService {
     for (const id of vendorIDs) {
       if (!this.vendorNameCache.has(id)) this.vendorNameCache.set(id, (await this.getCompany(id))?.companyName ?? undefined);
     }
+
+
+    let companyName: string | undefined;
+    if (contract?.companyID != null) {
+      companyName = (await this.getCompany(contract.companyID))?.companyName ?? undefined;
+    }
+    return this.assembleRecurringLines(options.contractID, contract, companyName, activeOn, periodLabels, serviceUnits, bundleUnits, serviceById, bundleById);
+  }
+
+  /**
+   * The recurring-lines roll-up for many contracts at once (one company's
+   * In Effect contracts, or a list of contract IDs). Each entity is read once
+   * for all the contracts with an `in` filter, so 50 contracts cost about
+   * eight API calls instead of five or more per contract. Each contract is
+   * priced exactly as getContractRecurringLines prices it.
+   */
+  async getContractsRecurringLines(options: { contractIDs?: number[]; companyID?: number; activeOn?: string; includeLines?: boolean }): Promise<AutotaskContractsRecurringLines> {
+    const activeOn = options.activeOn || new Date().toISOString().slice(0, 10);
+    const http = await this.ensureClient();
+    const requested = uniqueNumbers(options.contractIDs ?? []);
+    let contracts: AutotaskContract[];
+    if (requested.length > 0) {
+      if (requested.length > RECURRING_LINES_MAX_CONTRACTS) {
+        throw new Error(`Give at most ${RECURRING_LINES_MAX_CONTRACTS} contract IDs per call (${requested.length} given).`);
+      }
+      contracts = await http.query<AutotaskContract>('Contracts', [{ op: 'in', field: 'id', value: requested }], { maxRecords: requested.length });
+    } else if (options.companyID != null) {
+      contracts = await http.query<AutotaskContract>('Contracts', [
+        { op: 'eq', field: 'companyID', value: options.companyID },
+        { op: 'eq', field: 'status', value: 1 },
+      ], { maxRecords: RECURRING_LINES_MAX_CONTRACTS + 1 });
+      if (contracts.length > RECURRING_LINES_MAX_CONTRACTS) {
+        throw new Error(`Company ${options.companyID} has more than ${RECURRING_LINES_MAX_CONTRACTS} In Effect contracts; give contractIDs instead.`);
+      }
+    } else {
+      throw new Error('Give contractIDs or companyID.');
+    }
+    const ids = uniqueNumbers(contracts.map(c => c.id));
+    const notFound = requested.filter(id => !ids.includes(id));
+    const periodLabels = await this.servicePeriodLabels();
+
+    const inContracts: QueryFilter = { op: 'in', field: 'contractID', value: ids };
+    const activeFilters = (): QueryFilter[] => [inContracts, ...this.unitDateFilters(0, activeOn).slice(1)];
+    const readAll = async <T>(entity: string, filters: QueryFilter[]): Promise<T[]> => {
+      if (ids.length === 0) return [];
+      const rows = await http.query<T>(entity, filters, { maxRecords: RECURRING_LINES_MAX_ROWS + 1 });
+      if (rows.length > RECURRING_LINES_MAX_ROWS) {
+        throw new Error(`More than ${RECURRING_LINES_MAX_ROWS} ${entity} rows for these contracts; give fewer contract IDs per call.`);
+      }
+      return rows;
+    };
+    const serviceLines = await readAll<AutotaskContractService>('ContractServices', [inContracts]);
+    const serviceUnits = await readAll<AutotaskContractServiceUnit>('ContractServiceUnits', activeFilters());
+    const bundleLines = await readAll<AutotaskContractServiceBundle>('ContractServiceBundles', [inContracts]);
+    const bundleUnits = await readAll<AutotaskContractServiceBundleUnit>('ContractServiceBundleUnits', activeFilters());
+
+    const serviceById = new Map<number, AutotaskContractService>();
+    for (const l of serviceLines) if (l.id != null) serviceById.set(l.id, l);
+    const bundleById = new Map<number, AutotaskContractServiceBundle>();
+    for (const l of bundleLines) if (l.id != null) bundleById.set(l.id, l);
+
+
+    // Catalog, vendor and company names: one `in` query per entity for what is not cached yet.
+    const serviceIDs = uniqueNumbers(serviceUnits.map(u => u.serviceID ?? serviceById.get(u.contractServiceID as number)?.serviceID));
+    const bundleIDs = uniqueNumbers(bundleUnits.map(u => u.serviceBundleID ?? bundleById.get(u.contractServiceBundleID as number)?.serviceBundleID));
+    const fill = async (entity: string, wanted: number[], cache: Map<number, any>, value: (row: any) => any): Promise<void> => {
+      const missing = wanted.filter(id => !cache.has(id));
+      if (missing.length === 0) return;
+      const byId = new Map<number, any>();
+      for (let i = 0; i < missing.length; i += IN_FILTER_CHUNK) {
+        const chunk = missing.slice(i, i + IN_FILTER_CHUNK);
+        const rows = await http.query<any>(entity, [{ op: 'in', field: 'id', value: chunk }], { maxRecords: chunk.length });
+        for (const r of rows) byId.set(Number(r.id), r);
+      }
+      for (const id of missing) cache.set(id, byId.has(id) ? value(byId.get(id)) : (cache === this.vendorNameCache ? undefined : null));
+    };
+    await fill('Services', serviceIDs, this.serviceCatalogCache, r => r);
+    await fill('ServiceBundles', bundleIDs, this.bundleCatalogCache, r => r);
+    const vendorIDs = uniqueNumbers(serviceIDs.map(id => this.serviceCatalogCache.get(id)?.vendorCompanyID));
+    const companyIDs = uniqueNumbers(contracts.map(c => c.companyID));
+    await fill('Companies', uniqueNumbers([...vendorIDs, ...companyIDs]), this.vendorNameCache, r => r.companyName ?? undefined);
+
+    const results = contracts
+      .filter(c => c.id != null)
+      .map(c => {
+        const own = <T extends { contractID?: number }>(rows: T[]) => rows.filter(r => r.contractID === c.id);
+        const r = this.assembleRecurringLines(c.id as number, c, c.companyID != null ? this.vendorNameCache.get(c.companyID) : undefined,
+          activeOn, periodLabels, own(serviceUnits), own(bundleUnits), serviceById, bundleById);
+        return options.includeLines === false ? { ...r, lines: undefined, lineCount: r.lines.length } : { ...r, lineCount: r.lines.length };
+      })
+      .sort((a, b) => b.monthlyTotal - a.monthlyTotal || a.contractID - b.contractID);
+    const unresolved = new Set<number>();
+    for (const r of results) for (const t of r.unresolvedPeriodTypes) unresolved.add(t);
+    return {
+      activeOn,
+      ...(options.companyID != null && requested.length === 0 ? { companyID: options.companyID } : {}),
+      contractCount: results.length,
+      monthlyTotal: round2(results.reduce((a, r) => a + r.monthlyTotal, 0)),
+      monthlyCost: round2(results.reduce((a, r) => a + r.monthlyCost, 0)),
+      unresolvedPeriodTypes: Array.from(unresolved).sort((a, b) => a - b),
+      notFound,
+      contracts: results,
+    };
+  }
+
+  /** Prices one contract's active unit rows; shared by the single and multi-contract roll-ups. */
+  private assembleRecurringLines(
+    contractID: number,
+    contract: AutotaskContract | null,
+    companyName: string | undefined,
+    activeOn: string,
+    periodLabels: Map<number, string>,
+    serviceUnits: AutotaskContractServiceUnit[],
+    bundleUnits: AutotaskContractServiceBundleUnit[],
+    serviceById: Map<number, AutotaskContractService>,
+    bundleById: Map<number, AutotaskContractServiceBundle>,
+  ): AutotaskContractRecurringLines {
+    const unresolved = new Set<number>();
+    const lines: AutotaskContractRecurringLine[] = [];
 
     const monthlyFactor = (periodType?: number): number | null => {
       if (periodType == null) return null;
@@ -1567,12 +1692,8 @@ export class AutotaskService {
     }
 
     lines.sort((a, b) => b.monthlyTotal - a.monthlyTotal || a.name.localeCompare(b.name));
-    let companyName: string | undefined;
-    if (contract?.companyID != null) {
-      companyName = (await this.getCompany(contract.companyID))?.companyName ?? undefined;
-    }
     return {
-      contractID: options.contractID,
+      contractID,
       contractName: contract?.contractName,
       companyID: contract?.companyID,
       companyName,
