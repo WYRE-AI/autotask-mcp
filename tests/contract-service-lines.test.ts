@@ -386,6 +386,17 @@ describe('getContractRecurringLines price basis', () => {
     expect(result.assumedExtendedLines).toBe(0);
   });
 
+  test('a prorated row with no cost of its own uses the full-period catalog cost', async () => {
+    // Six months of a yearly service: price 60 against a 120 catalog rate; the catalog cost (96) is per year.
+    const service = oneRowService({ units: 1, price: 60, cost: 0, startDate: '2026-07-01T00:00:00.000Z', endDate: '2026-12-31T00:00:00.000Z' }, 120);
+    (service.getService as jest.Mock).mockResolvedValue({ id: 88, name: 'Yearly licence', unitPrice: 120, unitCost: 96, periodType: 5 });
+    const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-09-01' });
+
+    expect(result.lines[0].priceBasis).toBe('prorated');
+    expect(result.lines[0].monthlyTotal).toBe(10);
+    expect(result.lines[0].monthlyCost).toBe(8);
+  });
+
   test('a full year at the catalog rate stays extended and is divided by 12', async () => {
     const service = oneRowService({ units: 7, price: 4150.44, startDate: '2026-07-01T00:00:00.000Z', endDate: '2027-06-30T00:00:00.000Z' }, 592.92);
     const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-12-13' });

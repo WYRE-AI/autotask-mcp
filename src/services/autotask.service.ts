@@ -1706,7 +1706,8 @@ export class AutotaskService {
         unitCost,
         periodTotal,
         monthlyTotal: round2(periodTotal * perMonth),
-        monthlyCost: round2(units * unitCost * perMonth),
+        // A catalog fallback cost is a full-period rate, so only the row's own cost is spread over the term.
+        monthlyCost: round2(units * unitCost * (rawCost > 0 ? perMonth : (factor ?? 1))),
         startDate: u.startDate,
         endDate: u.endDate,
       };
