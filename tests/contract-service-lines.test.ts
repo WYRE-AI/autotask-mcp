@@ -354,6 +354,65 @@ describe('getContractRecurringLines price basis', () => {
     expect(result.assumedExtendedLines).toBe(1);
   });
 
+  // One yearly row with its catalog rate, for the prorated-term and zero-price checks.
+  const oneRowService = (row: { units: number; price: number; cost?: number; startDate?: string; endDate?: string }, catalogRate: number, periodType = 5) => {
+    const service = new AutotaskService(mockConfig, mockLogger);
+    jest.spyOn(service, 'getContract').mockResolvedValue({ id: 1, companyID: 2 } as any);
+    jest.spyOn(service, 'getFieldInfo').mockResolvedValue([PERIOD_TYPE_FIELD] as any);
+    jest.spyOn(service, 'getCompany').mockResolvedValue({ id: 2, companyName: 'X' } as any);
+    jest.spyOn(service, 'searchContractServiceBundles').mockResolvedValue([] as any);
+    jest.spyOn(service, 'searchContractServiceBundleUnits').mockResolvedValue([] as any);
+    jest.spyOn(service, 'searchContractServices').mockResolvedValue([{ id: 900, serviceID: 88, unitPrice: catalogRate }] as any);
+    jest.spyOn(service, 'searchContractServiceUnits').mockResolvedValue([
+      { id: 1, contractServiceID: 900, serviceID: 88, cost: 0, ...row },
+    ] as any);
+    jest.spyOn(service, 'getService').mockResolvedValue({ id: 88, name: 'Yearly licence', unitPrice: catalogRate, periodType } as any);
+    jest.spyOn(service, 'getServiceBundle').mockResolvedValue(null as any);
+    return service;
+  };
+
+  test('an 11-month first term of a yearly service is prorated and spread over 11 months', async () => {
+    // 15 units for 1 Aug to 30 Jun at a 261.72 yearly catalog rate: 261.72 x 11/12 = 239.91 per unit.
+    const service = oneRowService({ units: 15, price: 3592.38, cost: 3354.92, startDate: '2026-08-01T00:00:00.000Z', endDate: '2027-06-30T00:00:00.000Z' }, 261.72);
+    const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-12-13' });
+    const line = result.lines[0];
+
+    expect(line.priceBasis).toBe('prorated');
+    expect(line.monthsCovered).toBe(11);
+    expect(line.catalogUnitPrice).toBe(261.72);
+    expect(line.periodTotal).toBe(3592.38);
+    expect(line.monthlyTotal).toBe(326.58);
+    expect(line.monthlyCost).toBe(304.99);
+    expect(result.assumedExtendedLines).toBe(0);
+  });
+
+  test('a full year at the catalog rate stays extended and is divided by 12', async () => {
+    const service = oneRowService({ units: 7, price: 4150.44, startDate: '2026-07-01T00:00:00.000Z', endDate: '2027-06-30T00:00:00.000Z' }, 592.92);
+    const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-12-13' });
+
+    expect(result.lines[0].priceBasis).toBe('extended');
+    expect(result.lines[0].monthsCovered).toBeUndefined();
+    expect(result.lines[0].monthlyTotal).toBe(345.87);
+  });
+
+  test('a price that matches neither the full nor the prorated rate is still flagged', async () => {
+    const service = oneRowService({ units: 15, price: 3000, startDate: '2026-08-01T00:00:00.000Z', endDate: '2027-06-30T00:00:00.000Z' }, 261.72);
+    const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-12-13' });
+
+    expect(result.lines[0].priceBasis).toBe('assumed-extended');
+    expect(result.lines[0].monthlyTotal).toBe(250);
+    expect(result.assumedExtendedLines).toBe(1);
+  });
+
+  test('a zero-price line (a donated licence) is not flagged', async () => {
+    const service = oneRowService({ units: 100, price: 0, startDate: '2026-12-01T00:00:00.000Z', endDate: '2026-12-31T00:00:00.000Z' }, 0, 2);
+    const result = await service.getContractRecurringLines({ contractID: 1, activeOn: '2026-12-13' });
+
+    expect(result.lines[0].priceBasis).toBe('extended');
+    expect(result.lines[0].monthlyTotal).toBe(0);
+    expect(result.assumedExtendedLines).toBe(0);
+  });
+
   test('name falls through an empty catalog name and empty invoiceDescription', async () => {
     const result = await aicService().getContractRecurringLines({ contractID: 29747643, activeOn: '2026-09-08' });
 

@@ -171,14 +171,38 @@ function firstPositive(...values: Array<number | undefined | null>): number | un
  * Decide whether a ContractServiceUnits.price is the extended line amount or a
  * per-unit rate by comparing it with the catalog rate. Extended is the observed
  * default on live tenants; per-unit is accepted only when price itself matches
- * the catalog and price/units does not.
+ * the catalog and price/units does not. A price of 0 is 0 either way, so it is
+ * extended with nothing assumed. `termFraction` is the share of a full billing
+ * period the row covers (for example 11 of 12 months); when it is under 1 and
+ * price/units matches the catalog rate scaled by it, the row is a prorated
+ * (short) term, still an extended amount.
  */
-function classifyPriceBasis(price: number, units: number, catalogRate: number | undefined): 'extended' | 'per-unit' | 'assumed-extended' {
+function classifyPriceBasis(
+  price: number,
+  units: number,
+  catalogRate: number | undefined,
+  termFraction?: number,
+): 'extended' | 'per-unit' | 'prorated' | 'assumed-extended' {
+  if (price === 0) return 'extended';
   if (catalogRate == null || catalogRate <= 0 || units <= 0) return 'assumed-extended';
   const close = (a: number, b: number) => Math.abs(a - b) <= Math.max(0.011, b * 0.005);
   if (close(price / units, catalogRate)) return 'extended';
   if (units > 1 && close(price, catalogRate)) return 'per-unit';
+  if (termFraction != null && termFraction > 0 && termFraction < 0.99 && close(price / units, catalogRate * termFraction)) return 'prorated';
   return 'assumed-extended';
+}
+
+const DAYS_PER_MONTH = 365.25 / 12;
+
+/** Months from startDate to endDate inclusive (date parts only), or undefined if either is missing or bad. */
+function monthsCovered(startDate?: string, endDate?: string): number | undefined {
+  if (!startDate || !endDate) return undefined;
+  const start = Date.parse(startDate.slice(0, 10));
+  const end = Date.parse(endDate.slice(0, 10));
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  const months = ((end - start) / 86_400_000 + 1) / DAYS_PER_MONTH;
+  // A term of whole calendar months comes out a little off (30 or 31 days); snap within 0.1.
+  return Math.abs(months - Math.round(months)) <= 0.1 ? Math.round(months) : months;
 }
 
 function pushEq(filters: QueryFilter[], field: string, value: unknown): void {
@@ -1469,6 +1493,9 @@ export class AutotaskService {
    * the catalog rate the row is treated as extended (the expected case); if
    * price itself matches the catalog rate the row is treated as per-unit; with
    * no catalog match the row defaults to extended and says so in `priceBasis`.
+   * A row whose price matches the catalog rate scaled to the share of the period
+   * it covers (an 11-month first term of a yearly service) is `prorated`, and its
+   * monthly figures are spread over the months it covers. A price of 0 assumes nothing.
    *
    * Catalog and vendor lookups run sequentially and are cached on the service
    * instance; a rate-limit or auth error surfaces instead of degrading into
@@ -1644,7 +1671,11 @@ export class AutotaskService {
     ): AutotaskContractRecurringLine => {
       const units = Number(u.units ?? 0);
       const catalogRate = firstPositive(line?.unitPrice, cat?.unitPrice);
-      const basis = classifyPriceBasis(Number(u.price ?? 0), units, catalogRate);
+      const factor = monthlyFactor(cat?.periodType);
+      const periodMonths = factor != null && factor > 0 ? 1 / factor : undefined;
+      const covered = monthsCovered(u.startDate, u.endDate);
+      const termFraction = periodMonths != null && covered != null ? covered / periodMonths : undefined;
+      const basis = classifyPriceBasis(Number(u.price ?? 0), units, catalogRate, termFraction);
       const periodTotal = basis === 'per-unit' ? round2(units * Number(u.price ?? 0)) : round2(Number(u.price ?? 0));
       const unitPrice = units > 0 ? round4(periodTotal / units) : Number(u.price ?? 0);
       const rawCost = Number(u.cost ?? 0);
@@ -1653,8 +1684,9 @@ export class AutotaskService {
       const unitCost = rawCost > 0
         ? (basis === 'per-unit' ? rawCost : (units > 0 ? round4(rawCost / units) : rawCost))
         : (catalogCost ?? 0);
-      const factor = monthlyFactor(cat?.periodType);
       if (factor === null && cat?.periodType != null) unresolved.add(cat.periodType);
+      // A prorated term is spread over the months it covers, not a full period.
+      const perMonth = basis === 'prorated' && covered ? 1 / covered : (factor ?? 1);
       const fallbackName = source === 'service' ? `Service ${ids.serviceID}` : `Bundle ${ids.serviceBundleID}`;
       return {
         source,
@@ -1667,12 +1699,14 @@ export class AutotaskService {
         periodType: cat?.periodType,
         periodLabel: cat?.periodType != null ? periodLabels.get(cat.periodType) : undefined,
         priceBasis: basis,
+        ...(catalogRate != null ? { catalogUnitPrice: catalogRate } : {}),
+        ...(basis === 'prorated' && covered != null ? { monthsCovered: round2(covered) } : {}),
         units,
         unitPrice,
         unitCost,
         periodTotal,
-        monthlyTotal: round2(periodTotal * (factor ?? 1)),
-        monthlyCost: round2(units * unitCost * (factor ?? 1)),
+        monthlyTotal: round2(periodTotal * perMonth),
+        monthlyCost: round2(units * unitCost * perMonth),
         startDate: u.startDate,
         endDate: u.endDate,
       };

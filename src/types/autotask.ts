@@ -230,8 +230,12 @@ export interface AutotaskContractRecurringLine {
   vendorName?: string | undefined;
   periodType?: number | undefined;
   periodLabel?: string | undefined;
-  /** How ContractServiceUnits.price was read: extended line amount (observed default), per-unit rate, or assumed extended with no catalog match. */
-  priceBasis: 'extended' | 'per-unit' | 'assumed-extended';
+  /** How ContractServiceUnits.price was read: extended line amount (observed default), per-unit rate, extended for a prorated short term, or assumed extended with no catalog match. */
+  priceBasis: 'extended' | 'per-unit' | 'prorated' | 'assumed-extended';
+  /** The catalog (contract service, else service) unit price the row was checked against. */
+  catalogUnitPrice?: number | undefined;
+  /** Months a prorated row covers; its monthly figures are spread over these. */
+  monthsCovered?: number | undefined;
   units: number;
   unitPrice: number;
   unitCost: number;
