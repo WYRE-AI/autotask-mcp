@@ -447,3 +447,93 @@ describe('servicePeriodLabels cache poisoning', () => {
     expect(getFieldInfo).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('getContractsRecurringLines (many contracts)', () => {
+  const contracts = [
+    { id: 10, contractName: 'Small', companyID: 500 },
+    { id: 20, contractName: 'Big', companyID: 600 },
+  ];
+  const rows: Record<string, any[]> = {
+    Contracts: contracts,
+    ContractServices: [
+      { id: 1, contractID: 10, serviceID: 900 },
+      { id: 2, contractID: 20, serviceID: 900 },
+    ],
+    ContractServiceUnits: [
+      { contractID: 10, contractServiceID: 1, units: 2, price: 20, startDate: '2026-01-01', endDate: '2026-12-31' },
+      { contractID: 20, contractServiceID: 2, units: 10, price: 100, startDate: '2026-01-01', endDate: '2026-12-31' },
+    ],
+    ContractServiceBundles: [],
+    ContractServiceBundleUnits: [],
+    Services: [{ id: 900, name: 'Managed seat', unitPrice: 10, periodType: 2, vendorCompanyID: 700 }],
+    ServiceBundles: [],
+    Companies: [{ id: 500, companyName: 'Client A' }, { id: 600, companyName: 'Client B' }, { id: 700, companyName: 'Vendor' }],
+  };
+  const setup = () => {
+    const service = new AutotaskService(mockConfig, mockLogger);
+    const query = jest.fn(async (entity: string, _filters?: unknown, _opts?: unknown) => rows[entity] ?? []);
+    jest.spyOn(service as any, 'ensureClient').mockResolvedValue({ query });
+    jest.spyOn(service, 'getFieldInfo').mockResolvedValue([PERIOD_TYPE_FIELD] as any);
+    const single = jest.spyOn(service, 'getContract');
+    return { service, query, single };
+  };
+
+  test('prices each contract, totals them, and reads each entity once', async () => {
+    const { service, query, single } = setup();
+    const r = await service.getContractsRecurringLines({ contractIDs: [10, 20, 30], activeOn: '2026-06-01' });
+    expect(r.contractCount).toBe(2);
+    expect(r.contracts.map(c => c.contractID)).toEqual([20, 10]);
+    expect(r.contracts[0]).toMatchObject({ contractName: 'Big', companyName: 'Client B', monthlyTotal: 100, lineCount: 1 });
+    expect(r.contracts[1]).toMatchObject({ companyName: 'Client A', monthlyTotal: 20 });
+    expect(r.contracts[0].lines![0]).toMatchObject({ name: 'Managed seat', vendorName: 'Vendor' });
+    expect(r.monthlyTotal).toBe(120);
+    expect(r.notFound).toEqual([30]);
+    const entities = query.mock.calls.map(c => c[0]);
+    expect(entities).toEqual(['Contracts', 'ContractServices', 'ContractServiceUnits', 'ContractServiceBundles',
+      'ContractServiceBundleUnits', 'Services', 'Companies']);
+    const unitFilters = query.mock.calls.find(c => c[0] === 'ContractServiceUnits')![1];
+    expect(unitFilters).toEqual([
+      { op: 'in', field: 'contractID', value: [10, 20] },
+      { op: 'lte', field: 'startDate', value: '2026-06-01T23:59:59' },
+      { op: 'gte', field: 'endDate', value: '2026-06-01T00:00:00' },
+    ]);
+    expect(single).not.toHaveBeenCalled();
+  });
+
+  test('includeLines false returns totals only', async () => {
+    const { service } = setup();
+    const r = await service.getContractsRecurringLines({ contractIDs: [10, 20], includeLines: false, activeOn: '2026-06-01' });
+    expect(r.contracts[0].lines).toBeUndefined();
+    expect(r.contracts[0].lineCount).toBe(1);
+  });
+
+  test('companyID reads that company\'s In Effect contracts', async () => {
+    const { service, query } = setup();
+    await service.getContractsRecurringLines({ companyID: 500, activeOn: '2026-06-01' });
+    expect(query.mock.calls[0][1]).toEqual([
+      { op: 'eq', field: 'companyID', value: 500 },
+      { op: 'eq', field: 'status', value: 1 },
+    ]);
+  });
+
+  test('refuses no target, too many IDs, and too many rows', async () => {
+    const { service, query } = setup();
+    await expect(service.getContractsRecurringLines({})).rejects.toThrow('Give contractIDs or companyID');
+    await expect(service.getContractsRecurringLines({ contractIDs: Array.from({ length: 101 }, (_, i) => i + 1) }))
+      .rejects.toThrow('at most 100');
+    query.mockImplementation(async (entity: string) => entity === 'ContractServices'
+      ? Array.from({ length: 5001 }, (_, i) => ({ id: i, contractID: 10 })) : rows[entity] ?? []);
+    await expect(service.getContractsRecurringLines({ contractIDs: [10] })).rejects.toThrow('More than 5000 ContractServices rows');
+  });
+
+  test('the handler passes the arguments through', async () => {
+    const service = new AutotaskService(mockConfig, mockLogger);
+    const spy = jest.spyOn(service, 'getContractsRecurringLines').mockResolvedValue({
+      activeOn: '2026-06-01', contractCount: 0, monthlyTotal: 0, monthlyCost: 0, unresolvedPeriodTypes: [], notFound: [7], contracts: [],
+    });
+    const handler = new AutotaskToolHandler(service, mockLogger);
+    const res = await handler.callTool('autotask_get_contracts_recurring_lines', { contractIDs: [7], includeLines: false });
+    expect(spy).toHaveBeenCalledWith({ contractIDs: [7], companyID: undefined, activeOn: undefined, includeLines: false });
+    expect(JSON.stringify(res)).toContain('not found: 7');
+  });
+});

@@ -3086,6 +3086,19 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     }
   },
   {
+    name: 'autotask_get_contracts_recurring_lines',
+    description: 'The autotask_get_contract_recurring_lines roll-up for many contracts in one call: give contractIDs (up to 100) or a companyID (its In Effect contracts). Each contract is priced the same way, with its own monthlyTotal and lines, plus a grand total. Reads each entity once for all the contracts, so use this instead of calling autotask_get_contract_recurring_lines once per contract (MRR across clients, licensing reconciliation). Set includeLines false for totals only. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        contractIDs: { type: 'array', items: { type: 'number' }, minItems: 1, maxItems: 100, description: 'Contract IDs (up to 100). Give this or companyID.' },
+        companyID: { type: 'number', description: 'All In Effect contracts of this company (up to 100). Ignored when contractIDs is given.' },
+        activeOn: { type: 'string', description: 'ISO date (YYYY-MM-DD) the lines must be active on. Default: today.' },
+        includeLines: { type: 'boolean', description: 'Include each contract\'s lines (default true). False returns only the totals per contract.' }
+      }
+    }
+  },
+  {
     name: 'autotask_list_expiring_contracts',
     description: 'List contracts whose end date falls within the next N days (expiring-contracts report). Optionally include already-expired contracts, and scope to one company or the whole org.',
     inputSchema: {
@@ -4072,7 +4085,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   financial: {
     description: 'Quotes, quote items, opportunities, invoices, and contracts',
-    tools: ['autotask_get_quote', 'autotask_search_quotes', 'autotask_create_quote', 'autotask_get_quote_item', 'autotask_search_quote_items', 'autotask_create_quote_item', 'autotask_update_quote_item', 'autotask_delete_quote_item', 'autotask_get_opportunity', 'autotask_search_opportunities', 'autotask_create_opportunity', 'autotask_update_opportunity', 'autotask_search_invoices', 'autotask_search_contracts', 'autotask_get_contract', 'autotask_get_company_default_contract', 'autotask_list_expiring_contracts', 'autotask_search_contract_services', 'autotask_search_contract_service_units', 'autotask_search_contract_service_bundles', 'autotask_search_contract_service_bundle_units', 'autotask_get_contract_recurring_lines', 'autotask_create_contract', 'autotask_create_contracts_bulk', 'autotask_update_contract', 'autotask_create_contract_service', 'autotask_update_contract_service']
+    tools: ['autotask_get_quote', 'autotask_search_quotes', 'autotask_create_quote', 'autotask_get_quote_item', 'autotask_search_quote_items', 'autotask_create_quote_item', 'autotask_update_quote_item', 'autotask_delete_quote_item', 'autotask_get_opportunity', 'autotask_search_opportunities', 'autotask_create_opportunity', 'autotask_update_opportunity', 'autotask_search_invoices', 'autotask_search_contracts', 'autotask_get_contract', 'autotask_get_company_default_contract', 'autotask_list_expiring_contracts', 'autotask_search_contract_services', 'autotask_search_contract_service_units', 'autotask_search_contract_service_bundles', 'autotask_search_contract_service_bundle_units', 'autotask_get_contract_recurring_lines', 'autotask_get_contracts_recurring_lines', 'autotask_create_contract', 'autotask_create_contracts_bulk', 'autotask_update_contract', 'autotask_create_contract_service', 'autotask_update_contract_service']
   },
   products_and_services: {
     description: 'Products, services, and service bundles catalog',

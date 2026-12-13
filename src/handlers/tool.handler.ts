@@ -2429,6 +2429,11 @@ export class AutotaskToolHandler {
         const r = await s.getContractRecurringLines({ contractID: a.contractID, activeOn: a.activeOn });
         return { result: r, message: `${r.lines.length} recurring lines on contract ${a.contractID}, $${r.monthlyTotal.toFixed(2)}/month as of ${r.activeOn}` };
       }],
+      ['autotask_get_contracts_recurring_lines', async (a) => {
+        const r = await s.getContractsRecurringLines({ contractIDs: a.contractIDs, companyID: a.companyID, activeOn: a.activeOn, includeLines: a.includeLines });
+        const missing = r.notFound.length > 0 ? `; not found: ${r.notFound.join(', ')}` : '';
+        return { result: r, message: `${r.contractCount} contracts, ${r.monthlyTotal.toFixed(2)}/month as of ${r.activeOn}${missing}` };
+      }],
       ['autotask_list_expiring_contracts', async (a) => {
         const r = await s.listExpiringContracts(a);
         return { result: r, message: `Found ${r.length} contracts with end dates within ${a.daysAhead ?? 60} days` };

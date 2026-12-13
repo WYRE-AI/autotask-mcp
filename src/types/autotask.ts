@@ -256,6 +256,24 @@ export interface AutotaskContractRecurringLines {
   assumedExtendedLines: number;
 }
 
+/** One contract in the multi-contract roll-up; `lines` is left out when includeLines is false. */
+export interface AutotaskContractRecurringLinesSummary extends Omit<AutotaskContractRecurringLines, 'lines'> {
+  lines?: AutotaskContractRecurringLine[] | undefined;
+  lineCount: number;
+}
+
+export interface AutotaskContractsRecurringLines {
+  activeOn: string;
+  companyID?: number | undefined;
+  contractCount: number;
+  monthlyTotal: number;
+  monthlyCost: number;
+  unresolvedPeriodTypes: number[];
+  /** Requested contract IDs Autotask did not return. */
+  notFound: number[];
+  contracts: AutotaskContractRecurringLinesSummary[];
+}
+
 export interface AutotaskInvoice {
   id?: number;
   companyID?: number;
