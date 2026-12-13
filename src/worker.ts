@@ -122,8 +122,11 @@ function getAppServer(env: Env): AutotaskMcpServer {
   // one tenant), so it is not parsed there.
   let defaultQueueId: number | undefined;
   if (env.AUTH_MODE === 'gateway') {
-    // String() first: the binding may be a number, which has no trim().
-    if (String(env.AUTOTASK_DEFAULT_QUEUE_ID ?? '').trim()) {
+    // Check presence and type only, never coerce: a binding can be a number
+    // (no trim()) or a JSON object that String() cannot convert (it throws).
+    const raw: unknown = env.AUTOTASK_DEFAULT_QUEUE_ID;
+    const isSet = typeof raw === 'string' ? raw.trim() !== '' : raw !== undefined && raw !== null;
+    if (isSet) {
       logger.warn('AUTOTASK_DEFAULT_QUEUE_ID is ignored in gateway mode (queue IDs are tenant-specific).');
     }
   } else {
