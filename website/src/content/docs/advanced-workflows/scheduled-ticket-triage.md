@@ -102,15 +102,20 @@ You triage new Autotask tickets. Follow these steps exactly.
    - The results are not sorted and carry no total count. Sort the
      returned tickets by createDate, oldest first, and handle at most
      the first 25 of them in this run.
-   - Work out what is left for the summary:
+   - After step 3, work out what is left for the summary. A returned
+     ticket is still New, and so remaining, unless this run updated it
+     or skipped it because it was no longer New. Tickets beyond the
+     first 25, tickets whose update failed, and every handled ticket
+     in DRY RUN (nothing is updated) are remaining.
      - If fewer than 100 tickets came back, that was all of them:
-       remaining = returned - handled.
+       remaining = returned - updated - skipped.
      - If exactly 100 came back (hasMore is true), there may be more
-       than were returned. Say "at least <returned - handled> more
-       remaining" and don't claim they were the oldest overall.
-   - If anything is left, add a window warning to the summary. A
-     remaining ticket drops out of the normal search one SEARCH WINDOW
-     after its createDate, while it's still New.
+       than were returned. Say "at least <returned - updated - skipped>
+       more remaining" and don't claim they were the oldest overall.
+   - If anything is left, add a window warning to the summary, based
+     on the remaining tickets. A remaining ticket drops out of the
+     normal search one SEARCH WINDOW after its createDate, while it's
+     still New.
      - If fewer than 100 came back, name the oldest remaining ticket,
        its createDate, and the time it leaves the window (its createDate
        plus the SEARCH WINDOW).
@@ -249,7 +254,7 @@ Either way, use an API user whose security level allows only what this workflow 
 
 ### Tickets left behind after a backlog or a pause
 
-Each run handles at most 25 tickets and reports the rest as remaining. Those tickets stay New, and each one leaves the search one `SEARCH WINDOW` after it was created. Once a ticket is outside the window, no later run picks it up or reports it. That can happen when more than 25 tickets an hour keep arriving, or when no runs happen for a whole window (for example while the task is paused).
+Each run handles at most 25 tickets and reports the rest, plus any whose update failed, as remaining. Those tickets stay New, and each one leaves the search one `SEARCH WINDOW` after it was created. Once a ticket is outside the window, no later run picks it up or reports it. That can happen when more than 25 tickets an hour keep arriving, or when no runs happen for a whole window (for example while the task is paused).
 
 To catch up, change `SEARCH WINDOW` in the instructions to a wider value, use **Run now** until nothing is left, then set it back. Choose the wider value like this:
 
@@ -257,7 +262,7 @@ To catch up, change `SEARCH WINDOW` in the instructions to a wider value, use **
 - **The summary says "Earliest deadline unknown":** the search page was full, so older tickets may not have been returned and may be about to leave the window. Catch up straight away with a generous window, such as 7 days.
 - **After a pause:** a ticket left over before the pause could be up to one window old when the pause began. Cover the pause **plus** the normal window. For example, after a 48-hour pause with a 24-hour window, use at least 72 hours. If the last summary before the pause named an older ticket, reach back to its createDate. If that summary said "Earliest deadline unknown", use a generous window, such as 7 days plus the pause.
 
-A catch-up only clears the backlog with `MODE: LIVE`; in DRY RUN the tickets stay New. If the number remaining doesn't fall between runs, stop and fix the failures it reports (for example permission or rate-limit errors) before running it again.
+A catch-up only clears the backlog with `MODE: LIVE`; in DRY RUN the tickets stay New. Judge progress by each summary's **Updated** and **Failed** counts, not by the number remaining: when the search page is full (100 tickets), "at least N more remaining" is only a lower bound and can stay the same while the backlog shrinks. If a run updates nothing or reports failures (for example permission or rate-limit errors), stop and fix them before running it again.
 
 ### Rate limits
 
