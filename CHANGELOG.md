@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- **Node.js 22 or later.** `engines.node` is now `>=22.0.0` (was `>=20.0.0`; Node 20 is end of life, and several dependencies already require 22). CI tests on Node 22.x and 26.x; the Docker image already runs on Node 26.
+
 ### Added
 
 - **Products and configuration items: give an asset a real manufacturer and model.** Documentation tools that sync from Autotask take a configuration item's manufacturer and model from its product, so items on a generic product sync with neither.
