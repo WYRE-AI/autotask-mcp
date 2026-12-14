@@ -30,6 +30,7 @@ export function getServerVersion(override?: string): string {
 }
 
 export type TransportType = 'stdio' | 'http';
+export type ChangeReceiptsMode = 'off' | 'header' | 'on';
 export type AuthMode = 'env' | 'gateway';
 
 export interface EnvironmentConfig {
@@ -58,6 +59,7 @@ export interface EnvironmentConfig {
     mode: AuthMode;
   };
   lazyLoading?: boolean;
+  changeReceipts?: ChangeReceiptsMode;
 }
 
 /**
@@ -90,6 +92,7 @@ export interface GatewayCredentials {
    * S2S-verified requests; the server ignores it otherwise.
    */
   impersonateActingUser?: boolean;
+  changeReceiptsHeader?: string;
 }
 
 /**
@@ -114,6 +117,20 @@ export function parseImpersonationResourceId(
 // Env-var parse warnings go to stderr (console.error), never stdout, which is
 // the MCP channel in stdio mode.
 const stderrWarn = { warn: (msg: string) => console.error(`[WARN] ${msg}`) };
+
+let warnedInvalidChangeReceipts = false;
+
+export function parseChangeReceiptsMode(
+  raw: string | undefined,
+  logger: { warn: (msg: string) => void } = stderrWarn
+): ChangeReceiptsMode {
+  if (raw === 'off' || raw === 'header' || raw === 'on') return raw;
+  if (raw !== undefined && !warnedInvalidChangeReceipts) {
+    warnedInvalidChangeReceipts = true;
+    logger.warn('Invalid CHANGE_RECEIPTS value. Expected off, header, or on. Using off.');
+  }
+  return 'off';
+}
 
 /**
  * Extract credentials from gateway-injected environment variables
@@ -148,7 +165,9 @@ export function parseCredentialsFromHeaders(
     return Array.isArray(value) ? value[0] : value;
   };
 
+  const changeReceiptsHeader = getHeader('x-conduit-change-receipts');
   return {
+    ...(changeReceiptsHeader !== undefined ? { changeReceiptsHeader } : {}),
     username: getHeader('x-api-key'),
     secret: getHeader('x-api-secret'),
     integrationCode: getHeader('x-integration-code'),
@@ -217,6 +236,7 @@ export function loadEnvironmentConfig(): EnvironmentConfig {
     auth: {
       mode: authMode
     },
+    changeReceipts: parseChangeReceiptsMode(process.env.CHANGE_RECEIPTS),
     lazyLoading: process.env.LAZY_LOADING === 'true' || process.env.LAZY_LOADING === '1'
   };
 }
@@ -437,6 +457,7 @@ When AUTH_MODE=gateway, credentials are injected by the MCP Gateway:
   MCP_HTTP_HOST            - HTTP bind address when CONDUIT_S2S_SECRET is set (default: 0.0.0.0). Without a usable secret the listener is 127.0.0.1.
   CONDUIT_S2S_SECRET       - Required to start HTTP. Signs X-Gateway-S2S (HMAC-SHA256 of "t=<unix seconds>"). Empty and known placeholders are rejected.
   MCP_ALLOW_INSECURE_DEV   - Set to exactly 1 to start HTTP without a usable CONDUIT_S2S_SECRET. Local only; forces 127.0.0.1 and does not check X-Gateway-S2S.
+  CHANGE_RECEIPTS          - Change receipts: off (default), header, on
   LOG_LEVEL                - Logging level: error, warn, info, debug (default: info)
   LOG_FORMAT               - Log format: simple, json (default: simple)
   AUTOTASK_ENHANCE_CONCURRENCY - Max concurrent Autotask API calls used to resolve company/resource names on search results (default: 3). Kept low to stay under Autotask's concurrent-thread limit.
