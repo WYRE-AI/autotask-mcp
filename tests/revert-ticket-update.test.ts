@@ -17,7 +17,7 @@ function setup(changeReceipts = true, apiUrl: string | null = 'https://webservic
   const getTicket = jest.spyOn(service, 'getTicket').mockResolvedValue({ id: 123, status: 5 } as any);
   const update = jest.spyOn(AutotaskHttpClient.prototype, 'update').mockResolvedValue(undefined);
   const handler = new AutotaskToolHandler(service, logger, false, changeReceipts);
-  return { handler, getTicket, update };
+  return { handler, service, getTicket, update };
 }
 
 afterEach(() => {
@@ -88,7 +88,6 @@ test('does not retry a PATCH 404 as PUT', async () => {
 test.each([
   [{}, {}],
   [{ status: 1 }, { title: 'new' }],
-  [{ description: 'old' }, { description: 'new' }],
   [{ status: [] }, { status: 5 }],
   [{ title: 'x'.repeat(1025) }, { title: 'new' }],
   [null, { status: 1 }],
@@ -97,6 +96,22 @@ test.each([
   const result = await handler.callTool(REVERT_TICKET_TOOL, { ticketId: 123, restore, expect: expectFields });
   expect(result).toMatchObject({ isError: true, structuredContent: { code: 'invalid_restore' } });
   expect(getTicket).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test.each([
+  [{ status: 1, serviceLevelAgreementID: 10 }, { status: 5, serviceLevelAgreementID: 20 }],
+  [{ status: 1, description: 'old' }, { status: 5 }],
+  [{ status: 1 }, { status: 5, description: 'new' }],
+])('rejects non-allowlisted fields before any ticket read or write (%p, %p)', async (restore, expectFields) => {
+  const { handler, service, update, getTicket } = setup();
+  const updateTicket = jest.spyOn(service, 'updateTicket').mockResolvedValue(undefined);
+  const revertTicketFields = jest.spyOn(service, 'revertTicketFields').mockResolvedValue(undefined);
+  const result = await handler.callTool(REVERT_TICKET_TOOL, { ticketId: 123, restore, expect: expectFields });
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'invalid_restore' } });
+  expect(getTicket).not.toHaveBeenCalled();
+  expect(updateTicket).not.toHaveBeenCalled();
+  expect(revertTicketFields).not.toHaveBeenCalled();
   expect(update).not.toHaveBeenCalled();
 });
 

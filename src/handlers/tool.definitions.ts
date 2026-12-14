@@ -769,7 +769,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     },
     annotations: {
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: true
     }

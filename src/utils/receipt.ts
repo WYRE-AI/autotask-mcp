@@ -6,7 +6,7 @@ export const REVERT_TICKET_TOOL = 'autotask_revert_ticket_update';
 export const REVERTIBLE_TICKET_FIELDS: ReadonlySet<string> = new Set([
   'status', 'priority', 'queueID', 'assignedResourceID', 'assignedResourceRoleID',
   'dueDateTime', 'title', 'ticketType', 'ticketCategory', 'issueType', 'subIssueType',
-  'contactID', 'serviceLevelAgreementID',
+  'contactID',
 ]);
 
 export function canonicalJson(value: unknown): string {

@@ -57,7 +57,7 @@ Test vector: canonicalJson({"b":1,"a":[true,null,"x"],"c":{"z":"é","y":2}}) ===
 
 ## Autotask pilot tools
 
-- `autotask_update_ticket` compares the fields sent in the final payload with the full ticket state before and after the write. The undo allowlist is `status`, `priority`, `queueID`, `assignedResourceID`, `assignedResourceRoleID`, `dueDateTime`, `title`, `ticketType`, `ticketCategory`, `issueType`, `subIssueType`, `contactID`, and `serviceLevelAgreementID`. A change to either assignment field includes both fields in undo. Date strings for fields ending in `DateTime` or `Date` compare by parsed instant.
+- `autotask_update_ticket` compares the fields sent in the final payload with the full ticket state before and after the write. The undo allowlist is `status`, `priority`, `queueID`, `assignedResourceID`, `assignedResourceRoleID`, `dueDateTime`, `title`, `ticketType`, `ticketCategory`, `issueType`, `subIssueType`, and `contactID`. A change to either assignment field includes both fields in undo. Date strings for fields ending in `DateTime` or `Date` compare by parsed instant.
 - `autotask_update_ticket_checklist_item` emits an update receipt with reason `no_expect_guard`.
 - `autotask_create_ticket_note` emits a create receipt with reason `notification_may_have_sent`.
 
