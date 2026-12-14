@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
-import { AutotaskRateLimitError } from '../services/autotask-http.js';
+import { AutotaskRateLimitError, ZoneDE1RefusedError, type AutotaskRequestOptions } from '../services/autotask-http.js';
 import { PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
@@ -1078,10 +1078,11 @@ export class AutotaskToolHandler {
     payload.assignedResourceRoleID = await this.autotaskService.resolveRoleForResource(payload.assignedResourceID, roleName);
   }
 
-  private async readTicketState(ticketId: number): Promise<Record<string, unknown> | null> {
+  private async readTicketState(ticketId: number, opts?: AutotaskRequestOptions): Promise<Record<string, unknown> | null> {
     try {
-      return await this.autotaskService.getTicket(ticketId, true);
+      return await this.autotaskService.getTicket(ticketId, true, opts);
     } catch (err) {
+      if (err instanceof ZoneDE1RefusedError) throw err;
       this.logger.warn(`Ticket state unavailable after a best-effort read: ${safeErrorDetail(err)}`);
       return null;
     }
@@ -1168,9 +1169,10 @@ export class AutotaskToolHandler {
       throw new RevertTicketError('Both assignment fields must be restored together.', { code: 'invalid_restore' });
     }
     if (isZoneDE1(await this.autotaskService.getBaseUrl())) {
-      throw new RevertTicketError('Ticket undo is disabled in Autotask zone DE1.', { code: 'undo_disabled_zone' });
+      throw new ZoneDE1RefusedError();
     }
-    const current: Record<string, unknown> | null = await this.autotaskService.getTicket(ticketId, true);
+    const opts = { refuseDE1: true };
+    const current: Record<string, unknown> | null = await this.autotaskService.getTicket(ticketId, true, opts);
     if (!current) {
       throw new RevertTicketError(`Ticket ${ticketId} was not found.`, { code: 'not_found' });
     }
@@ -1190,10 +1192,10 @@ export class AutotaskToolHandler {
       );
     }
 
-    await this.autotaskService.revertTicketFields(ticketId, restore);
+    await this.autotaskService.revertTicketFields(ticketId, restore, opts);
     let verified: boolean | null = null;
     const receipt = await this.makeReceipt(async () => {
-      const after = await this.readTicketState(ticketId);
+      const after = await this.readTicketState(ticketId, opts);
       const fields = {
         tool: REVERT_TICKET_TOOL,
         operation: 'update' as const,
@@ -1331,7 +1333,16 @@ export class AutotaskToolHandler {
         const receipt = await this.makeReceipt(() => this.ticketUpdateReceipt(ticketId, payload, before));
         return { result: ticketId, message: `Successfully updated ticket ${ticketId}`, receipt };
       }],
-      [REVERT_TICKET_TOOL, async (a) => this.revertTicketUpdate(a.ticketId, a.restore, a.expect)],
+      [REVERT_TICKET_TOOL, async (a) => {
+        try {
+          return await this.revertTicketUpdate(a.ticketId, a.restore, a.expect);
+        } catch (err) {
+          if (err instanceof ZoneDE1RefusedError) {
+            throw new RevertTicketError(err.message, { code: err.code });
+          }
+          throw err;
+        }
+      }],
       // Ticket Charges
       ['autotask_get_ticket_charge', async (a) => {
         const r = await s.getTicketCharge(a.chargeId);

@@ -52,7 +52,7 @@ test('uses PATCH only and attaches an inverse receipt', async () => {
   const { handler, update, getTicket } = setup();
   getTicket.mockResolvedValueOnce({ id: 123, status: 5 } as any).mockResolvedValueOnce({ id: 123, status: 1 } as any);
   const result = await handler.callTool(REVERT_TICKET_TOOL, args);
-  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
+  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false, refuseDE1: true });
   expect(getTicket).toHaveBeenCalledTimes(2);
   expect(JSON.parse(result.content[0]!.text).data).toEqual({
     noop: false, ticketId: 123, restoredFields: ['status'], verified: true,
@@ -88,9 +88,9 @@ test.each([
 test('restores without emitting a receipt when the pilot is off', async () => {
   const { handler, update, getTicket } = setup(false);
   const result = await handler.callTool(REVERT_TICKET_TOOL, args);
-  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
+  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false, refuseDE1: true });
   expect(getTicket).toHaveBeenCalledTimes(1);
-  expect(getTicket).toHaveBeenCalledWith(123, true);
+  expect(getTicket).toHaveBeenCalledWith(123, true, { refuseDE1: true });
   expect(getTicket.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[0]);
   expect(result.isError).toBeFalsy();
   expect(JSON.parse(result.content[0]!.text).data).toEqual({
@@ -120,7 +120,7 @@ test('restores both assignment fields together', async () => {
     .mockResolvedValueOnce({ id: 123, ...restore } as any);
   const result = await handler.callTool(REVERT_TICKET_TOOL, { ticketId: 123, restore, expect: expectFields });
   expect(result.isError).toBeFalsy();
-  expect(update).toHaveBeenCalledWith('Tickets', 123, restore, { putFallback: false });
+  expect(update).toHaveBeenCalledWith('Tickets', 123, restore, { putFallback: false, refuseDE1: true });
   expect(JSON.parse(result.content[0]!.text).data).toEqual({
     noop: false, ticketId: 123, restoredFields: ['assignedResourceID', 'assignedResourceRoleID'], verified: true,
   });
@@ -195,4 +195,45 @@ test('refuses undo when zone auto-detection resolves to DE1', async () => {
   expect(fetchMock.mock.calls[0]?.[0]).toEqual(expect.stringContaining('zoneInformation'));
   expect(getTicket).not.toHaveBeenCalled();
   expect(update).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['guard GET', ['GET']],
+  ['PATCH', ['GET', 'PATCH']],
+  ['verification GET', ['GET', 'PATCH', 'GET']],
+] as const)('refuses to retry the %s when zone discovery moves to DE1', async (phase, methods) => {
+  const { handler, update, getTicket } = setup(true, null);
+  update.mockRestore();
+  getTicket.mockRestore();
+
+  const originalZone = 'https://webservices2.autotask.net/atservicesrest/';
+  const de1 = 'https://webservices18.autotask.net/atservicesrest/';
+  const fetchMock = jest.spyOn(global, 'fetch')
+    .mockResolvedValueOnce(Response.json({ zoneName: 'original', url: originalZone }));
+  if (methods.length > 1) {
+    fetchMock.mockResolvedValueOnce(Response.json({ item: { id: 123, status: 5 } }));
+  }
+  if (phase === 'verification GET') {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  }
+  fetchMock
+    .mockResolvedValueOnce(new Response('Stale zone', { status: 401 }))
+    .mockResolvedValueOnce(Response.json({ zoneName: 'DE1', url: de1 }));
+
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+    expect.stringContaining('zoneInformation'),
+    ...methods.map(method => originalZone + (method === 'GET' ? 'v1.0/Tickets/123' : 'v1.0/Tickets')),
+    expect.stringContaining('zoneInformation'),
+  ]);
+  expect(fetchMock.mock.calls.slice(1, -1).map(([, init]) => init?.method)).toEqual(methods);
+  expect(result._meta).toBeUndefined();
+  if (phase === 'verification GET') {
+    expect(result.isError).toBeFalsy();
+    expect(JSON.parse(result.content[0]!.text).data).toEqual({
+      noop: false, ticketId: 123, restoredFields: ['status'], verified: null,
+    });
+  } else {
+    expect(result).toMatchObject({ isError: true, structuredContent: { code: 'undo_disabled_zone' } });
+  }
 });

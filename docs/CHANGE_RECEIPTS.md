@@ -74,14 +74,16 @@ Assignment resource and role must be restored together. If either assignment fie
 
 The tool reads the ticket and returns `not_found` if it is missing. If all requested fields already match `restore`, it returns `{ "noop": true, "ticketId": 123 }` without a write. Otherwise, a mismatch with `expect` returns `conflict` and structured field details (`field`, `expected`, `current`) without a write. The guard compares the values read immediately before the PATCH. The check and the write are not atomic, so a change made between them can be overwritten.
 
-If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled and returns `noop: false`, `ticketId`, `restoredFields`, and `verified`. With receipts enabled, the tool reads the ticket again. When every restored field matches, `verified` is `true` and the tool builds a redo receipt subject to the same caps and redaction rules. If any value differs, `verified` is `false` and the receipt has reason `concurrent_change`. If receipts are disabled or the read fails, `verified` is `null`. A failed read yields a receipt with reason `after_state_unavailable`.
+If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled and returns `noop: false`, `ticketId`, `restoredFields`, and `verified`. With receipts enabled, the tool reads the ticket again. When every restored field matches, `verified` is `true` and the tool builds a redo receipt subject to the same caps and redaction rules. If any value differs, `verified` is `false` and the receipt has reason `concurrent_change`. If receipts are disabled or the read fails, `verified` is `null`. A failed read normally yields a receipt with reason `after_state_unavailable`.
 
-DE1 is Autotask zone 18, identified by the resolved API hostname `webservices18.autotask.net`. Ticket updates there emit receipts with reason `undo_disabled_zone`. The revert tool returns an error with that code before reading or writing the ticket.
+DE1 is Autotask zone 18, identified by the resolved API hostname `webservices18.autotask.net`. Ticket updates there emit receipts with reason `undo_disabled_zone`. The revert tool returns an error with that code before reading or writing the ticket. Its ticket reads and PATCH are also refused if a stale-zone retry resolves to DE1 mid-call. If this happens during the verification read, the revert returns success with `verified: null` and omits the receipt.
 
 ## Limits
 
 Autotask has no ETag/If-Match, so neither the update receipt nor the revert is atomic. `concurrent_change` only catches another writer's change if it is visible on the post-write read. If our PATCH overwrites a change made between the pre-read and our PATCH, the receipt cannot detect it and may restore the pre-read value.
 
-Undo relies on the revert tool's guard. Before writing, it re-reads the ticket and refuses with `conflict` unless every field matches `expect`.
+Undo relies on the revert tool's guard. Before writing, it re-reads the ticket and refuses with `conflict` unless every field matches `expect`. The guard compares field values without checking revision history, so if later edits return those fields to the values in `expect`, a delayed repeat using the same receipt can write again.
+
+A verified revert confirms the values observed after the PATCH. If another writer edits a guarded field between the guard read and the PATCH, the revert can overwrite that edit and still verify. The redo receipt restores the value from the guard read, so it cannot recover the intervening edit.
 
 The connector builds receipts after the write. If the result is lost in transit, the undo data is lost too. Conduit stores the receipts it receives. The connector has no recovery store.

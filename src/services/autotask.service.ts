@@ -7,7 +7,7 @@
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
+import { AutotaskHttpClient, QueryFilter, isAbortError, type AutotaskRequestOptions } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -502,11 +502,11 @@ export class AutotaskService {
   // Tickets
   // =====================================================
 
-  async getTicket(id: number, fullDetails: boolean = false): Promise<AutotaskTicket | null> {
+  async getTicket(id: number, fullDetails: boolean = false, opts?: AutotaskRequestOptions): Promise<AutotaskTicket | null> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting ticket with ID: ${id}, fullDetails: ${fullDetails}`);
-      const ticket = await http.get<AutotaskTicket>('Tickets', id);
+      const ticket = await http.get<AutotaskTicket>('Tickets', id, opts);
       if (!ticket) return null;
       return fullDetails ? ticket : this.optimizeTicketData(ticket);
     } catch (error) {
@@ -662,9 +662,9 @@ export class AutotaskService {
     return (await this.ensureClient()).getBaseUrl();
   }
 
-  async revertTicketFields(id: number, restore: Record<string, unknown>): Promise<void> {
+  async revertTicketFields(id: number, restore: Record<string, unknown>, opts?: AutotaskRequestOptions): Promise<void> {
     const http = await this.ensureClient();
-    await http.update('Tickets', id, restore, { putFallback: false });
+    await http.update('Tickets', id, restore, { ...opts, putFallback: false });
   }
 
   // =====================================================
