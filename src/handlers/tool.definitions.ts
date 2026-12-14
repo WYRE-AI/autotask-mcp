@@ -756,7 +756,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
 
   {
     name: 'autotask_revert_ticket_update',
-    description: "Undo a ticket update using a change receipt. Reads the current ticket fields and refuses to write if they differ from the receipt's expected values. The check and the write are not atomic, so a change made between them can be overwritten.",
+    description: "Undo a ticket update using a change receipt. Reads the current ticket fields and refuses to write if they differ from the receipt's expected values. The check and the write are not atomic, so a change made between them can be overwritten. Assignment resource and role must be restored together.",
     inputSchema: {
       type: 'object',
       properties: {

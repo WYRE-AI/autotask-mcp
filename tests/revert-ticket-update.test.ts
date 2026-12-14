@@ -55,7 +55,7 @@ test('uses PATCH only and attaches an inverse receipt', async () => {
   expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
   expect(getTicket).toHaveBeenCalledTimes(2);
   expect(JSON.parse(result.content[0]!.text).data).toEqual({
-    noop: false, ticketId: 123, restoredFields: ['status'],
+    noop: false, ticketId: 123, restoredFields: ['status'], verified: true,
   });
   const receipt = result._meta?.[RECEIPT_META_KEY] as ChangeReceipt;
   expect(receipt).toMatchObject({
@@ -63,6 +63,26 @@ test('uses PATCH only and attaches an inverse receipt', async () => {
     undo: { tool: REVERT_TICKET_TOOL, args: { ...args, receiptId: receipt.receiptId, restore: args.expect, expect: args.restore } },
   });
   expect(receipt.undoDigest).toBe(undoDigest(receipt.undo!.args));
+});
+
+test.each([
+  [{ id: 123, status: 4 }, false, 'concurrent_change'],
+  [null, null, 'after_state_unavailable'],
+] as const)('reports verification and omits redo when the post-write state is %p', async (after, verified, reason) => {
+  const { handler, getTicket } = setup();
+  getTicket.mockResolvedValueOnce({ id: 123, status: 5 } as any);
+  if (after) {
+    getTicket.mockResolvedValueOnce(after as any);
+  } else {
+    getTicket.mockRejectedValueOnce(new Error('Post-write read failed'));
+  }
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(result.isError).toBeFalsy();
+  expect(getTicket).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(result.content[0]!.text).data).toEqual({
+    noop: false, ticketId: 123, restoredFields: ['status'], verified,
+  });
+  expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({ reversible: false, reason, undo: null });
 });
 
 test('restores without emitting a receipt when the pilot is off', async () => {
@@ -73,7 +93,40 @@ test('restores without emitting a receipt when the pilot is off', async () => {
   expect(getTicket).toHaveBeenCalledWith(123, true);
   expect(getTicket.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[0]);
   expect(result.isError).toBeFalsy();
+  expect(JSON.parse(result.content[0]!.text).data).toEqual({
+    noop: false, ticketId: 123, restoredFields: ['status'], verified: null,
+  });
   expect(result._meta).toBeUndefined();
+});
+
+test.each(['assignedResourceID', 'assignedResourceRoleID'])('refuses to restore %s alone', async (field) => {
+  const { handler, service, update, getTicket } = setup(false, 'https://webservices18.autotask.net/atservicesrest/');
+  const getBaseUrl = jest.spyOn(service, 'getBaseUrl');
+  const result = await handler.callTool(REVERT_TICKET_TOOL, {
+    ticketId: 123, restore: { [field]: 1 }, expect: { [field]: 5 },
+  });
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'invalid_restore' } });
+  expect(result.content[0]!.text).toContain('Both assignment fields must be restored together.');
+  expect(getBaseUrl).not.toHaveBeenCalled();
+  expect(getTicket).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test('restores both assignment fields together', async () => {
+  const { handler, getTicket, update } = setup();
+  const restore = { assignedResourceID: 7, assignedResourceRoleID: 9 };
+  const expectFields = { assignedResourceID: 10, assignedResourceRoleID: 8 };
+  getTicket.mockResolvedValueOnce({ id: 123, ...expectFields } as any)
+    .mockResolvedValueOnce({ id: 123, ...restore } as any);
+  const result = await handler.callTool(REVERT_TICKET_TOOL, { ticketId: 123, restore, expect: expectFields });
+  expect(result.isError).toBeFalsy();
+  expect(update).toHaveBeenCalledWith('Tickets', 123, restore, { putFallback: false });
+  expect(JSON.parse(result.content[0]!.text).data).toEqual({
+    noop: false, ticketId: 123, restoredFields: ['assignedResourceID', 'assignedResourceRoleID'], verified: true,
+  });
+  expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({
+    reversible: true, undo: { args: { restore: expectFields, expect: restore } },
+  });
 });
 
 test('does not retry a PATCH 404 as PUT', async () => {

@@ -22,6 +22,10 @@
 
 ### Added
 
+- **`autotask_revert_ticket_update`.** Restores ticket fields from a change receipt using PATCH only. Refuses on conflict and is unavailable in Autotask zone DE1.
+- **Change receipt opt-in.** `CHANGE_RECEIPTS` accepts `off` (default), `header`, and `on`. The `X-Conduit-Change-Receipts` header is trusted only on S2S-verified gateway requests.
+- **Change receipt metadata.** Ticket updates, checklist-item updates, and ticket-note creation can emit receipts at `result._meta["ai.wyre/receipt"]`.
+
 - **Per-connection opt-in to acting-user impersonation** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). In gateway mode, `X-Autotask-Impersonate-Acting-User: on` (also `true`/`1`) turns on acting-user impersonation for that request's connection, alongside the global `AUTOTASK_IMPERSONATE_ACTING_USER`. Conduit sets it from the Autotask connection's stored setting. Like `X-Conduit-Acting-User-Email`, it is honored only after `X-Gateway-S2S` verifies. Without it (and without the env flag) writes run as the API user. The permission-500 retry as the API user still applies.
 
 ### Added
@@ -69,6 +73,8 @@
   - `autotask_get_contract_recurring_lines` — one-call roll-up per contract: every active line joined to the catalog (service name, vendor, billing period) and normalized to a monthly total, for MRR reporting and licensing reconciliation. Period types that cannot be resolved from the `Services.periodType` picklist are reported in `unresolvedPeriodTypes` instead of guessed.
 
 ### Changed
+
+- **Tool response metadata.** `tools/call` responses now pass through `_meta`. With receipts enabled, ticket updates make one GET before the write and one GET after it.
 
 - **Migrated from `@modelcontextprotocol/sdk` v1 to the v2 SDK (`@modelcontextprotocol/server` + `@modelcontextprotocol/node` 2.0.0-beta.5) with dual-era serving.** All three entrypoints now consume one shared per-request server factory (`AutotaskMcpServer.requestFactory()`), so the tool/resource/prompt surface can never drift between protocol eras:
   - **stdio** is served via `serveStdio(factory)` — the opening handshake pins the connection to its era (classic 2025 `initialize` or modern 2026-07-28).

@@ -1134,6 +1134,12 @@ export class AutotaskToolHandler {
       undoFields.add('assignedResourceID');
       undoFields.add('assignedResourceRoleID');
     }
+    for (const field of undoFields) {
+      const expectedValue = Object.prototype.hasOwnProperty.call(payload, field) ? payload[field] : before[field];
+      if (!valuesEqual(after[field], expectedValue, field)) {
+        return buildReceipt(fields, 'concurrent_change');
+      }
+    }
     return buildReceipt(fields, {
       restore: Object.fromEntries([...undoFields].map(field => [field, before[field]])),
       expect: Object.fromEntries([...undoFields].map(field => [field, after[field]])),
@@ -1157,6 +1163,9 @@ export class AutotaskToolHandler {
       throw new RevertTicketError('Restore and expect must contain the same non-empty set of fields.', {
         code: 'invalid_restore',
       });
+    }
+    if (restoredFields.includes('assignedResourceID') !== restoredFields.includes('assignedResourceRoleID')) {
+      throw new RevertTicketError('Both assignment fields must be restored together.', { code: 'invalid_restore' });
     }
     if (isZoneDE1(await this.autotaskService.getBaseUrl())) {
       throw new RevertTicketError('Ticket undo is disabled in Autotask zone DE1.', { code: 'undo_disabled_zone' });
@@ -1182,6 +1191,7 @@ export class AutotaskToolHandler {
     }
 
     await this.autotaskService.revertTicketFields(ticketId, restore);
+    let verified: boolean | null = null;
     const receipt = await this.makeReceipt(async () => {
       const after = await this.readTicketState(ticketId);
       const fields = {
@@ -1192,13 +1202,15 @@ export class AutotaskToolHandler {
         warnings: ticketChangeWarnings(restoredFields.filter(field => !valuesEqual(current[field], restore[field], field))),
       };
       if (!after) return buildReceipt(fields, 'after_state_unavailable');
+      verified = restoredFields.every(field => valuesEqual(after[field], restore[field], field));
+      if (!verified) return buildReceipt(fields, 'concurrent_change');
       return buildReceipt(fields, {
         restore: Object.fromEntries(restoredFields.map(field => [field, current[field]])),
         expect: restore,
       });
     });
     return {
-      result: { noop: false, ticketId, restoredFields },
+      result: { noop: false, ticketId, restoredFields, verified },
       message: `Successfully restored ticket ${ticketId}`,
       receipt,
     };

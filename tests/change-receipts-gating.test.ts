@@ -155,6 +155,26 @@ test('includes the resolved assignment pair in undo, even if only the role chang
   });
 });
 
+test.each([7, 10])('checks the resource after a role-only update (resource read back as %i)', async (resourceID) => {
+  const { getTicket, update } = mockService();
+  getTicket.mockReset()
+    .mockResolvedValueOnce({ id: 42, assignedResourceID: 7, assignedResourceRoleID: 9 })
+    .mockResolvedValueOnce({ id: 42, assignedResourceID: resourceID, assignedResourceRoleID: 8 });
+  const handler = new AutotaskToolHandler(new AutotaskService({ name: 'test', version: '0', autotask: {} }, logger), logger, false, true);
+  const result = await handler.callTool(updateTool, { ticketId: 42, assignedResourceRoleID: 8 });
+  expect(update).toHaveBeenCalledWith(42, { assignedResourceRoleID: 8 });
+  expect(result.isError).toBeFalsy();
+  expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject(resourceID === 7 ? {
+    reversible: true,
+    undo: { args: {
+      restore: { assignedResourceID: 7, assignedResourceRoleID: 9 },
+      expect: { assignedResourceID: 7, assignedResourceRoleID: 8 },
+    } },
+  } : {
+    reversible: false, reason: 'concurrent_change', undo: null,
+  });
+});
+
 test('marks successful DE1 updates as non-reversible', async () => {
   const { getBaseUrl } = mockService();
   getBaseUrl.mockResolvedValue('https://webservices18.autotask.net');

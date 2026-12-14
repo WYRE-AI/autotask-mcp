@@ -53,7 +53,7 @@ Test vector: canonicalJson({"b":1,"a":[true,null,"x"],"c":{"z":"é","y":2}}) ===
 ## Reason codes
 "notification_may_have_sent", "time_logged", "not_reversible_operation", "before_state_unavailable", "after_state_unavailable", "concurrent_change", "field_not_revertible", "too_large", "redacted_field", "undo_disabled_zone", "no_expect_guard", "revert_tool_pending", "no_change"
 
-`concurrent_change` means a changed field in the submitted payload had a different value on the post-write read, so the receipt has no undo.
+`concurrent_change` means the post-write read found an unexpected value in a field needed for undo or redo, so the receipt has no undo.
 
 ## Warning codes
 "status_change_may_notify", "assignment_change_may_notify"
@@ -70,8 +70,18 @@ Use `CHANGE_RECEIPTS=header` on a deployment with gateway S2S verification. The 
 
 Call `autotask_revert_ticket_update` with the receipt's `undo.args`. The tool takes a required numeric `ticketId`, an optional string `receiptId`, and required `restore` and `expect` objects. Both objects must contain the same non-empty set of allowlisted ticket fields. Values may be strings up to 1024 characters, finite numbers, booleans, or null. Invalid maps return `invalid_restore`.
 
+Assignment resource and role must be restored together. If either assignment field appears, both `assignedResourceID` and `assignedResourceRoleID` are required in each object.
+
 The tool reads the ticket and returns `not_found` if it is missing. If all requested fields already match `restore`, it returns `{ "noop": true, "ticketId": 123 }` without a write. Otherwise, a mismatch with `expect` returns `conflict` and structured field details (`field`, `expected`, `current`) without a write. The guard compares the values read immediately before the PATCH. The check and the write are not atomic, so a change made between them can be overwritten.
 
-If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled and returns `{ "noop": false, "ticketId": 123, "restoredFields": ["status"] }`. With receipts enabled, it also reads the ticket again to build an inverse receipt subject to the same caps and redaction rules.
+If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled and returns `noop: false`, `ticketId`, `restoredFields`, and `verified`. With receipts enabled, the tool reads the ticket again. When every restored field matches, `verified` is `true` and the tool builds a redo receipt subject to the same caps and redaction rules. If any value differs, `verified` is `false` and the receipt has reason `concurrent_change`. If receipts are disabled or the read fails, `verified` is `null`. A failed read yields a receipt with reason `after_state_unavailable`.
 
 DE1 is Autotask zone 18, identified by the resolved API hostname `webservices18.autotask.net`. Ticket updates there emit receipts with reason `undo_disabled_zone`. The revert tool returns an error with that code before reading or writing the ticket.
+
+## Limits
+
+Autotask has no ETag/If-Match, so neither the update receipt nor the revert is atomic. `concurrent_change` only catches another writer's change if it is visible on the post-write read. If our PATCH overwrites a change made between the pre-read and our PATCH, the receipt cannot detect it and may restore the pre-read value.
+
+Undo relies on the revert tool's guard. Before writing, it re-reads the ticket and refuses with `conflict` unless every field matches `expect`.
+
+The connector builds receipts after the write. If the result is lost in transit, the undo data is lost too. Conduit stores the receipts it receives. The connector has no recovery store.
