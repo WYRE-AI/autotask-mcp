@@ -6,7 +6,7 @@
   - header: emit only when BOTH (a) the request came through the gateway path whose S2S header was verified (same trust condition already used for X-Conduit-Acting-User-Email) AND (b) request header X-Conduit-Change-Receipts equals exactly "1". The header is ignored on any request that is not S2S-verified.
   - on: always emit (stdio / self-hosted single tenant only).
   - Any other value is treated as off (log a warning once).
-- Revert tools are always listed and always work, regardless of CHANGE_RECEIPTS. Only receipt emission is gated.
+- Revert tools are always listed and always work, regardless of CHANGE_RECEIPTS. The pre-write guard always reads the ticket. Receipt emission and its post-write read are gated.
 
 ## Where
 Write-tool results carry result._meta["ai.wyre/receipt"]. The model-facing content text is unchanged. isError results never carry a receipt. A receipt failure must never fail or block the write: catch, log at debug/warn, and omit or degrade the receipt.
@@ -51,7 +51,10 @@ Test vector: canonicalJson({"b":1,"a":[true,null,"x"],"c":{"z":"é","y":2}}) ===
 - changedFields contains names only, so it needs no value redaction.
 
 ## Reason codes
-"notification_may_have_sent", "time_logged", "not_reversible_operation", "before_state_unavailable", "after_state_unavailable", "field_not_revertible", "too_large", "redacted_field", "undo_disabled_zone", "no_expect_guard", "revert_tool_pending", "no_change"
+"notification_may_have_sent", "time_logged", "not_reversible_operation", "before_state_unavailable", "after_state_unavailable", "concurrent_change", "field_not_revertible", "too_large", "redacted_field", "undo_disabled_zone", "no_expect_guard", "revert_tool_pending", "no_change"
+
+`concurrent_change` means a changed field in the submitted payload had a different value on the post-write read, so the receipt has no undo.
+
 ## Warning codes
 "status_change_may_notify", "assignment_change_may_notify"
 
@@ -67,8 +70,8 @@ Use `CHANGE_RECEIPTS=header` on a deployment with gateway S2S verification. The 
 
 Call `autotask_revert_ticket_update` with the receipt's `undo.args`. The tool takes a required numeric `ticketId`, an optional string `receiptId`, and required `restore` and `expect` objects. Both objects must contain the same non-empty set of allowlisted ticket fields. Values may be strings up to 1024 characters, finite numbers, booleans, or null. Invalid maps return `invalid_restore`.
 
-The tool reads the ticket and returns `not_found` if it is missing. If all requested fields already match `restore`, it returns `{ "noop": true, "ticketId": 123 }` without a write. Otherwise, a mismatch with `expect` returns `conflict` and structured field details (`field`, `expected`, `current`) without a write. The guard compares the values read immediately before the PATCH. The Autotask API does not apply the guard atomically with the write.
+The tool reads the ticket and returns `not_found` if it is missing. If all requested fields already match `restore`, it returns `{ "noop": true, "ticketId": 123 }` without a write. Otherwise, a mismatch with `expect` returns `conflict` and structured field details (`field`, `expected`, `current`) without a write. The guard compares the values read immediately before the PATCH. The check and the write are not atomic, so a change made between them can be overwritten.
 
-If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled, reads the ticket again, and returns `{ "noop": false, "ticketId": 123, "restoredFields": ["status"] }`. With receipts enabled, it emits an inverse receipt subject to the same caps and redaction rules.
+If the guard passes, the tool PATCHes the restore fields with PUT fallback disabled and returns `{ "noop": false, "ticketId": 123, "restoredFields": ["status"] }`. With receipts enabled, it also reads the ticket again to build an inverse receipt subject to the same caps and redaction rules.
 
 DE1 is Autotask zone 18, identified by the resolved API hostname `webservices18.autotask.net`. Ticket updates there emit receipts with reason `undo_disabled_zone`. The revert tool returns an error with that code before reading or writing the ticket.

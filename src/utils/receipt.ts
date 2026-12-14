@@ -38,6 +38,35 @@ export function valuesEqual(a: unknown, b: unknown, field: string): boolean {
   return canonicalJson(a) === canonicalJson(b);
 }
 
+function readErrorProperty(value: unknown, key: string): unknown {
+  try {
+    return (value as Record<string, unknown> | null | undefined)?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
+export function safeErrorDetail(err: unknown): string {
+  let detail: string = typeof err;
+  try {
+    if (err instanceof Error) {
+      const name = readErrorProperty(err, 'name');
+      detail = typeof name === 'string' && /^[A-Za-z_$][\w$]*$/.test(name) ? name : 'Error';
+    }
+  } catch {
+    // A proxy can throw during the instanceof check.
+  }
+
+  for (const key of ['status', 'statusCode', 'response']) {
+    const value = readErrorProperty(err, key);
+    const status = key === 'response' ? readErrorProperty(value, 'status') : value;
+    if (typeof status === 'number' && Number.isFinite(status)) {
+      return `${detail} (HTTP ${status})`;
+    }
+  }
+  return detail;
+}
+
 export function isZoneDE1(baseUrl: string): boolean {
   try {
     return new URL(baseUrl).hostname.toLowerCase() === 'webservices18.autotask.net';

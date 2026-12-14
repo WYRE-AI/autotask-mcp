@@ -15,7 +15,7 @@ import { vendorStatus } from '../utils/vendor-error.js';
 import { buildTicketSearchParams } from './intent-router.js';
 import {
   buildReceipt, isRestoreValue, isSecretField, isZoneDE1, MAX_UNDO_STRING_LENGTH,
-  RECEIPT_META_KEY, REVERTIBLE_TICKET_FIELDS, REVERT_TICKET_TOOL, valuesEqual,
+  RECEIPT_META_KEY, REVERTIBLE_TICKET_FIELDS, REVERT_TICKET_TOOL, safeErrorDetail, valuesEqual,
   type ChangeReceipt, type RestoreValue,
 } from '../utils/receipt.js';
 
@@ -1081,8 +1081,8 @@ export class AutotaskToolHandler {
   private async readTicketState(ticketId: number): Promise<Record<string, unknown> | null> {
     try {
       return await this.autotaskService.getTicket(ticketId, true);
-    } catch {
-      this.logger.debug('Ticket state unavailable after a best-effort read');
+    } catch (err) {
+      this.logger.warn(`Ticket state unavailable after a best-effort read: ${safeErrorDetail(err)}`);
       return null;
     }
   }
@@ -1093,18 +1093,19 @@ export class AutotaskToolHandler {
     if (!this.changeReceipts) return undefined;
     try {
       return await build();
-    } catch {
-      this.logger.debug('Could not build change receipt');
+    } catch (err) {
+      this.logger.warn(`Could not build change receipt: ${safeErrorDetail(err)}`);
       return undefined;
     }
   }
 
   private async ticketUpdateReceipt(
     ticketId: number,
-    sentFields: string[],
+    payload: Record<string, unknown>,
     before: Record<string, unknown> | null
   ): Promise<ChangeReceipt> {
     const after = await this.readTicketState(ticketId);
+    const sentFields = Object.keys(payload);
     const changedFields = before && after
       ? sentFields.filter(field => !valuesEqual(before[field], after[field], field))
       : sentFields;
@@ -1120,6 +1121,9 @@ export class AutotaskToolHandler {
     if (!before) return buildReceipt(fields, 'before_state_unavailable');
     if (!after) return buildReceipt(fields, 'after_state_unavailable');
     if (!changedFields.length) return buildReceipt(fields, 'no_change');
+    if (changedFields.some(field => !valuesEqual(after[field], payload[field], field))) {
+      return buildReceipt(fields, 'concurrent_change');
+    }
     if (changedFields.some(isSecretField)) return buildReceipt(fields, 'redacted_field');
     if (changedFields.some(field => !REVERTIBLE_TICKET_FIELDS.has(field))) {
       return buildReceipt(fields, 'field_not_revertible');
@@ -1178,8 +1182,8 @@ export class AutotaskToolHandler {
     }
 
     await this.autotaskService.revertTicketFields(ticketId, restore);
-    const after = await this.readTicketState(ticketId);
-    const receipt = await this.makeReceipt(() => {
+    const receipt = await this.makeReceipt(async () => {
+      const after = await this.readTicketState(ticketId);
       const fields = {
         tool: REVERT_TICKET_TOOL,
         operation: 'update' as const,
@@ -1312,7 +1316,7 @@ export class AutotaskToolHandler {
         await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
         const before = this.changeReceipts ? await this.readTicketState(ticketId) : null;
         await s.updateTicket(ticketId, payload);
-        const receipt = await this.makeReceipt(() => this.ticketUpdateReceipt(ticketId, Object.keys(payload), before));
+        const receipt = await this.makeReceipt(() => this.ticketUpdateReceipt(ticketId, payload, before));
         return { result: ticketId, message: `Successfully updated ticket ${ticketId}`, receipt };
       }],
       [REVERT_TICKET_TOOL, async (a) => this.revertTicketUpdate(a.ticketId, a.restore, a.expect)],

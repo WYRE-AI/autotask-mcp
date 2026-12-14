@@ -67,10 +67,11 @@ test('uses PATCH only and attaches an inverse receipt', async () => {
 
 test('restores without emitting a receipt when the pilot is off', async () => {
   const { handler, update, getTicket } = setup(false);
-  getTicket.mockResolvedValueOnce({ id: 123, status: 5 }).mockResolvedValueOnce({ id: 123, status: 1 });
   const result = await handler.callTool(REVERT_TICKET_TOOL, args);
   expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
-  expect(getTicket).toHaveBeenCalledTimes(2);
+  expect(getTicket).toHaveBeenCalledTimes(1);
+  expect(getTicket).toHaveBeenCalledWith(123, true);
+  expect(getTicket.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[0]);
   expect(result.isError).toBeFalsy();
   expect(result._meta).toBeUndefined();
 });

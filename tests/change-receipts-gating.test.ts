@@ -106,10 +106,33 @@ test('uses the Worker environment for on mode', async () => {
   expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({ tool: updateTool, reversible: true });
 });
 
-test('degrades a successful write when its before state is unavailable', async () => {
+test('omits undo when a changed field differs from the submitted value', async () => {
   const { getTicket, update } = mockService();
-  getTicket.mockReset().mockRejectedValueOnce(new Error('read failed')).mockResolvedValueOnce({ id: 42, status: 5 } as any);
+  getTicket.mockReset()
+    .mockResolvedValueOnce({ id: 42, status: 1, title: 'Fixed' })
+    .mockResolvedValueOnce({ id: 42, status: 4, title: 'Fixed' });
   const result = await gatewayCall('on', false);
+  expect(update).toHaveBeenCalledWith(42, { status: 5, title: 'Fixed' });
+  expect(result.isError).toBeFalsy();
+  expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({
+    changedFields: ['status'], reversible: false, reason: 'concurrent_change', undo: null, undoDigest: null,
+  });
+});
+
+test('degrades a successful write and warns with safe details when its before state is unavailable', async () => {
+  const { getTicket, update } = mockService();
+  const token = 'fake-secret-token';
+  const url = 'https://example.test/private';
+  const message = `Read failed at ${url} with token ${token}`;
+  const error = Object.assign(new Error(message), { name: 'RateLimitError', status: 429 });
+  const warn = jest.spyOn(logger, 'warn').mockImplementation(() => {});
+  getTicket.mockReset().mockRejectedValueOnce(error).mockResolvedValueOnce({ id: 42, status: 5 });
+  const result = await gatewayCall('on', false);
+  expect(warn).toHaveBeenCalledWith('Ticket state unavailable after a best-effort read: RateLimitError (HTTP 429)');
+  const warnings = JSON.stringify(warn.mock.calls);
+  expect(warnings).not.toContain(message);
+  expect(warnings).not.toContain(token);
+  expect(warnings).not.toContain(url);
   expect(update).toHaveBeenCalledTimes(1);
   expect(result.isError).toBeFalsy();
   expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({
