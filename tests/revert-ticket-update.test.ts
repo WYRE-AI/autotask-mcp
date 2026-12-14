@@ -1,0 +1,129 @@
+import { AutotaskToolHandler } from '../src/handlers/tool.handler';
+import { AutotaskService } from '../src/services/autotask.service';
+import { AutotaskHttpClient } from '../src/services/autotask-http';
+import { _resetZoneUrlCache } from '../src/utils/config';
+import { Logger } from '../src/utils/logger';
+import { RECEIPT_META_KEY, REVERT_TICKET_TOOL, undoDigest, type ChangeReceipt } from '../src/utils/receipt';
+
+const logger = new Logger('error');
+const args = { ticketId: 123, restore: { status: 1 }, expect: { status: 5 } };
+
+function setup(changeReceipts = true, apiUrl: string | null = 'https://webservices2.autotask.net/atservicesrest/') {
+  const service = new AutotaskService({
+    name: 'test',
+    version: '0',
+    autotask: { username: 'receipt-test@example.com', secret: 'test', integrationCode: 'test', ...(apiUrl ? { apiUrl } : {}) },
+  }, logger);
+  const getTicket = jest.spyOn(service, 'getTicket').mockResolvedValue({ id: 123, status: 5 } as any);
+  const update = jest.spyOn(AutotaskHttpClient.prototype, 'update').mockResolvedValue(undefined);
+  const handler = new AutotaskToolHandler(service, logger, false, changeReceipts);
+  return { handler, getTicket, update };
+}
+
+afterEach(() => {
+  jest.restoreAllMocks();
+  _resetZoneUrlCache();
+});
+
+test('returns a no-op when every field is already restored, even with the pilot off', async () => {
+  const { handler, update, getTicket } = setup(false);
+  getTicket.mockResolvedValue({ id: 123, status: 1 } as any);
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(JSON.parse(result.content[0]!.text)).toMatchObject({
+    message: expect.stringContaining('already restored'), data: { noop: true, ticketId: 123 },
+  });
+  expect(update).not.toHaveBeenCalled();
+  expect(result._meta).toBeUndefined();
+});
+
+test('reports conflicting values without writing, including through the lazy dispatcher', async () => {
+  const { handler, update, getTicket } = setup();
+  getTicket.mockResolvedValue({ id: 123, status: 4 } as any);
+  const result = await handler.callTool('autotask_execute_tool', { toolName: REVERT_TICKET_TOOL, arguments: args });
+  expect(result).toMatchObject({
+    isError: true,
+    structuredContent: { code: 'conflict', ticketId: 123, fields: [{ field: 'status', expected: 5, current: 4 }] },
+  });
+  expect(result._meta).toBeUndefined();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test('uses PATCH only and attaches an inverse receipt', async () => {
+  const { handler, update, getTicket } = setup();
+  getTicket.mockResolvedValueOnce({ id: 123, status: 5 } as any).mockResolvedValueOnce({ id: 123, status: 1 } as any);
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
+  expect(getTicket).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(result.content[0]!.text).data).toEqual({
+    noop: false, ticketId: 123, restoredFields: ['status'],
+  });
+  const receipt = result._meta?.[RECEIPT_META_KEY] as ChangeReceipt;
+  expect(receipt).toMatchObject({
+    tool: REVERT_TICKET_TOOL, changedFields: ['status'], reversible: true,
+    undo: { tool: REVERT_TICKET_TOOL, args: { ...args, receiptId: receipt.receiptId, restore: args.expect, expect: args.restore } },
+  });
+  expect(receipt.undoDigest).toBe(undoDigest(receipt.undo!.args));
+});
+
+test('restores without emitting a receipt when the pilot is off', async () => {
+  const { handler, update, getTicket } = setup(false);
+  getTicket.mockResolvedValueOnce({ id: 123, status: 5 }).mockResolvedValueOnce({ id: 123, status: 1 });
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(update).toHaveBeenCalledWith('Tickets', 123, { status: 1 }, { putFallback: false });
+  expect(getTicket).toHaveBeenCalledTimes(2);
+  expect(result.isError).toBeFalsy();
+  expect(result._meta).toBeUndefined();
+});
+
+test('does not retry a PATCH 404 as PUT', async () => {
+  const { handler, update } = setup(false);
+  update.mockRestore();
+  const fetchMock = jest.spyOn(global, 'fetch').mockImplementation(async () => new Response('Missing', { status: 404 }));
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(result.isError).toBe(true);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('PATCH');
+});
+
+test.each([
+  [{}, {}],
+  [{ status: 1 }, { title: 'new' }],
+  [{ description: 'old' }, { description: 'new' }],
+  [{ status: [] }, { status: 5 }],
+  [{ title: 'x'.repeat(1025) }, { title: 'new' }],
+  [null, { status: 1 }],
+])('refuses invalid_restore before contacting Autotask (%p)', async (restore, expectFields) => {
+  const { handler, update, getTicket } = setup();
+  const result = await handler.callTool(REVERT_TICKET_TOOL, { ticketId: 123, restore, expect: expectFields });
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'invalid_restore' } });
+  expect(getTicket).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test('refuses undo in DE1 even when receipts are disabled', async () => {
+  const { handler, update, getTicket } = setup(false, 'https://webservices18.autotask.net/atservicesrest/');
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'undo_disabled_zone' } });
+  expect(getTicket).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
+
+test('reports a missing ticket without writing', async () => {
+  const { handler, update, getTicket } = setup();
+  getTicket.mockResolvedValue(null);
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'not_found' } });
+  expect(update).not.toHaveBeenCalled();
+});
+
+test('refuses undo when zone auto-detection resolves to DE1', async () => {
+  const { handler, update, getTicket } = setup(true, null);
+  const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(Response.json({
+    zoneName: 'DE1', url: 'https://webservices18.autotask.net/atservicesrest/',
+  }));
+  const result = await handler.callTool(REVERT_TICKET_TOOL, args);
+  expect(result).toMatchObject({ isError: true, structuredContent: { code: 'undo_disabled_zone' } });
+  expect(fetchMock.mock.calls[0]?.[0]).toEqual(expect.stringContaining('zoneInformation'));
+  expect(getTicket).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});

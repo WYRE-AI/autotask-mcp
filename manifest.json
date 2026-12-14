@@ -26,12 +26,20 @@
         "AUTOTASK_USERNAME": "${user_config.autotask_username}",
         "AUTOTASK_SECRET": "${user_config.autotask_secret}",
         "AUTOTASK_INTEGRATION_CODE": "${user_config.autotask_integration_code}",
+        "CHANGE_RECEIPTS": "${user_config.change_receipts}",
         "MCP_TRANSPORT": "stdio"
       }
     }
   },
   "tools_generated": true,
   "user_config": {
+    "change_receipts": {
+      "type": "string",
+      "title": "Change Receipts",
+      "description": "Change receipt pilot mode (off, header, or on)",
+      "default": "off",
+      "required": false
+    },
     "autotask_username": {
       "type": "string",
       "title": "Autotask Username",

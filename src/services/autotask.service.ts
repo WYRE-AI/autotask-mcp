@@ -658,6 +658,15 @@ export class AutotaskService {
     }
   }
 
+  async getBaseUrl(): Promise<string> {
+    return (await this.ensureClient()).getBaseUrl();
+  }
+
+  async revertTicketFields(id: number, restore: Record<string, unknown>): Promise<void> {
+    const http = await this.ensureClient();
+    await http.update('Tickets', id, restore, { putFallback: false });
+  }
+
   // =====================================================
   // Ticket Charges (child of Tickets for create/delete)
   // =====================================================

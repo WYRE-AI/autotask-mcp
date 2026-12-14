@@ -532,7 +532,7 @@ export class AutotaskHttpClient {
     return resourceId === undefined ? undefined : { resourceId, source: 'email' };
   }
 
-  private async baseUrl(signal?: AbortSignal): Promise<string> {
+  async getBaseUrl(signal?: AbortSignal): Promise<string> {
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
     const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger, fetch, { signal });
     // Normalize: strip trailing slashes and append /v1.0 root.
@@ -605,7 +605,7 @@ export class AutotaskHttpClient {
     opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
   ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
-    const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
+    const url = path.startsWith('http') ? path : `${await this.getBaseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
     // An abort during zone resolution must not start the request.
     if (opts.signal?.aborted) throw abortError(method, path);
 
@@ -813,7 +813,7 @@ export class AutotaskHttpClient {
       }
     }
 
-    const base = await this.baseUrl();
+    const base = await this.getBaseUrl();
     const absoluteUrl = `${base}${finalPath}`;
     if (new URL(absoluteUrl).host !== new URL(base).host) {
       throw new Error('Autotask rawRequest: refusing to send to non-zone host');
