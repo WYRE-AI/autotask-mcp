@@ -116,7 +116,7 @@ description: Example prompts for adding and searching notes and attachments.
 **Prompt:**
 > "Add a company note for 29683451 titled 'Account Review' with description 'Quarterly review scheduled for March 15. Contract renewal discussion needed.'"
 
-**What happens:** The server calls `autotask_create_company_note` with `companyId: 29683451`, `title: "Account Review"`, and `description: "Quarterly review scheduled for March 15. Contract renewal discussion needed."`.
+**What happens:** The server looks up the note's action type with `autotask_get_field_info` (entity `CompanyNotes`, field `actionType`) and the assignee with `autotask_search_resources`, then calls `autotask_create_company_note` with `companyID: 29683451`, `title: "Account Review"`, `description: "Quarterly review scheduled for March 15. Contract renewal discussion needed."`, `actionType`, and `assignedResourceID`. The title and description are stored in the CompanyNotes `name` and `note` fields, and the start and end times default to now.
 
 ---
 
