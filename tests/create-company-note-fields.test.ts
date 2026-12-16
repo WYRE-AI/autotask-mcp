@@ -136,6 +136,31 @@ describe('autotask_create_company_note tool', () => {
     });
   });
 
+  test('native name/note from the tool call win over title/description', async () => {
+    const fetchMock = mockFetch();
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+    const result = await handler.callTool('autotask_create_company_note', {
+      ...base, title: 'Alias title', description: 'Alias body', name: 'Native name', note: 'Native body',
+    });
+
+    expect(result.isError).toBeFalsy();
+    const body = sent(fetchMock)[0]!.body;
+    expect(body.name).toBe('Native name');
+    expect(body.note).toBe('Native body');
+  });
+
+  test('a native name alone does not drop the description alias', async () => {
+    const fetchMock = mockFetch();
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+    await handler.callTool('autotask_create_company_note', { ...base, name: 'Native name' });
+
+    const body = sent(fetchMock)[0]!.body;
+    expect(body.name).toBe('Native name');
+    expect(body.note).toBe('Spoke with Ada');
+  });
+
   test.each([
     ['actionType', /autotask_get_field_info/],
     ['assignedResourceID', /autotask_search_resources/],

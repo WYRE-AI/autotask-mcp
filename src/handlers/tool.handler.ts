@@ -1491,6 +1491,10 @@ export class AutotaskToolHandler {
         const id = await s.createCompanyNote(a.companyId, {
           title: a.title,
           description: a.description,
+          // Native CompanyNotes fields are forwarded too, so the service can
+          // let them win over the title/description aliases.
+          ...(a.name !== undefined ? { name: a.name } : {}),
+          ...(a.note !== undefined ? { note: a.note } : {}),
           actionType: a.actionType,
           assignedResourceID: a.assignedResourceID,
           ...(a.startDateTime != null ? { startDateTime: a.startDateTime } : {}),
