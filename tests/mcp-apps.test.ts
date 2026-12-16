@@ -101,20 +101,22 @@ describe('MCP Apps ticket card', () => {
   });
 
   describe('buildTicketCard', () => {
+    const table: Record<string, Array<{ value: string; label: string }>> = {
+      'Tickets.status': [{ value: '1', label: 'New' }],
+      'Tickets.priority': [{ value: '2', label: 'High' }],
+      'Tickets.queueID': [{ value: '8', label: 'Service Desk' }],
+      'TicketNotes.noteType': [{ value: '3', label: 'Task Notes' }],
+      'TicketNotes.publish': [
+        { value: '1', label: 'All Autotask Users (Internal)' },
+        { value: '2', label: 'Client Portal' },
+      ],
+    };
     const picklists = {
-      getPicklistValues: jest.fn(async (entity: string, field: string) => {
-        const table: Record<string, Array<{ value: string; label: string }>> = {
-          'Tickets.status': [{ value: '1', label: 'New' }],
-          'Tickets.priority': [{ value: '2', label: 'High' }],
-          'Tickets.queueID': [{ value: '8', label: 'Service Desk' }],
-          'TicketNotes.noteType': [{ value: '3', label: 'Task Notes' }],
-          'TicketNotes.publish': [
-            { value: '1', label: 'All Autotask Users (Internal)' },
-            { value: '2', label: 'Client Portal' },
-          ],
-        };
-        return table[`${entity}.${field}`] ?? [];
-      }),
+      getPicklistValues: jest.fn(async (entity: string, field: string) => table[`${entity}.${field}`] ?? []),
+      // The card reads both note defaults from one snapshot of TicketNotes.
+      getPicklistValueSets: jest.fn(async (entity: string, fields: string[]) =>
+        fields.map((field) => table[`${entity}.${field}`] ?? []),
+      ),
     };
     const service = {
       searchTicketNotes: jest.fn(async () => [
@@ -168,11 +170,14 @@ describe('MCP Apps ticket card', () => {
     });
 
     it('omits note defaults when no internal publish option exists (fail-safe)', async () => {
+      const valuesFor = async (entity: string, field: string) =>
+        entity === 'TicketNotes' && field === 'publish'
+          ? [{ value: '2', label: 'Client Portal' }]
+          : picklists.getPicklistValues(entity, field);
       const noInternal = {
-        getPicklistValues: jest.fn(async (entity: string, field: string) =>
-          entity === 'TicketNotes' && field === 'publish'
-            ? [{ value: '2', label: 'Client Portal' }]
-            : picklists.getPicklistValues(entity, field),
+        getPicklistValues: jest.fn(valuesFor),
+        getPicklistValueSets: jest.fn(async (entity: string, fields: string[]) =>
+          Promise.all(fields.map((field) => valuesFor(entity, field))),
         ),
       };
       const card = await buildTicketCard(
@@ -197,6 +202,9 @@ describe('MCP Apps ticket card', () => {
     it('survives picklist and note failures (card is best-effort)', async () => {
       const failing = {
         getPicklistValues: jest.fn(async () => {
+          throw new Error('Autotask 500');
+        }),
+        getPicklistValueSets: jest.fn(async () => {
           throw new Error('Autotask 500');
         }),
       };

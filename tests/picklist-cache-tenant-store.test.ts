@@ -191,6 +191,64 @@ describe('PicklistCache shared store', () => {
     }
   });
 
+  it('a short 429 Retry-After is reported as the 30 s backoff the cache enforces', async () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const load = jest.fn().mockRejectedValue(new AutotaskRateLimitError('HTTP 429', 1));
+      const cache = new PicklistCache(logger, load, 'k');
+      const first = await cache.lookupFields('Tickets');
+      expect(first.unavailable).toEqual({ status: 429, rateLimitedUntil: 1_000 + 30_000 });
+
+      // Autotask's 1 s is over, but the cache still refuses to reload, so the
+      // wait reported to the caller has to cover the full 30 s.
+      now.mockReturnValue(2_000);
+      expect(await cache.lookupFields('Tickets')).toEqual(first);
+      expect(load).toHaveBeenCalledTimes(1);
+
+      now.mockReturnValue(1_000 + 30_000);
+      await cache.lookupFields('Tickets');
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('getPicklistValueSets reads every field from one snapshot, even when the entry has expired', async () => {
+    const pick = (name: string, label: string): FieldInfo => ({
+      name,
+      dataType: 'integer',
+      isRequired: false,
+      isReadOnly: false,
+      isQueryable: true,
+      isReference: false,
+      isPickList: true,
+      picklistValues: [{ value: '1', label }],
+    });
+    const noteFields = (label: string): FieldInfo[] => [pick('noteType', label), pick('publish', label)];
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const load = jest.fn().mockResolvedValueOnce(noteFields('Old')).mockResolvedValueOnce(noteFields('New'));
+      await new PicklistCache(logger, load, 'k').getFields('TicketNotes');
+
+      now.mockReturnValue(1_000 + TTL_MS);
+      const [noteTypes, publish] = await new PicklistCache(logger, load, 'k').getPicklistValueSets('TicketNotes', ['noteType', 'publish']);
+
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(noteTypes?.[0]?.label).toBe('New');
+      expect(publish?.[0]?.label).toBe('New');
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('getPicklistValueSets returns [] for a field that is missing or not a picklist', async () => {
+    const load = jest.fn().mockResolvedValue(fields('X'));
+    const sets = await new PicklistCache(logger, load, 'k').getPicklistValueSets('Tickets', ['status', 'nope']);
+    expect(sets).toHaveLength(2);
+    expect(sets[0]?.[0]?.label).toBe('X');
+    expect(sets[1]).toEqual([]);
+  });
+
   it.each([false, true])('a timed-out joiner reuses fresh replacement fields (signalled: %s)', async (signalled) => {
     jest.useFakeTimers();
     try {

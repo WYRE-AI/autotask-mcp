@@ -204,10 +204,9 @@ async function resolveNoteDefaults(
   logger: Logger,
 ): Promise<{ noteType: number; publish: number } | undefined> {
   try {
-    const [noteTypes, publishValues] = await Promise.all([
-      picklists.getPicklistValues('TicketNotes', 'noteType'),
-      picklists.getPicklistValues('TicketNotes', 'publish'),
-    ]);
+    // One field-info snapshot for both values: two separate lookups can
+    // straddle a refresh and pair a new note type with an old publish option.
+    const [noteTypes = [], publishValues = []] = await picklists.getPicklistValueSets('TicketNotes', ['noteType', 'publish']);
 
     const noteType =
       noteTypes.find((v) => /task note|general|note/i.test(v.label)) ?? noteTypes[0];

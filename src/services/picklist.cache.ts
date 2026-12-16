@@ -55,7 +55,13 @@ const SHARED_MAX_ENTRIES = 1000;
 /** Why the latest field-info load failed: the vendor HTTP status, when there was one. */
 export interface FieldsUnavailable {
   status?: number;
-  /** On HTTP 429: when (epoch ms) Autotask said to try again. */
+  /**
+   * On HTTP 429: the earliest time (epoch ms) this cache will ask Autotask
+   * again, which is what a caller should be told to wait for. It is the later
+   * of Autotask's Retry-After and the RETRY_BACKOFF_MS the cache enforces
+   * after any failed load, so a 1 s Retry-After is reported as the 30 s wait
+   * the cache will actually impose.
+   */
   rateLimitedUntil?: number;
 }
 
@@ -98,6 +104,14 @@ interface InFlight {
  */
 function retryDeadline(failure: FieldsUnavailable): number {
   return Math.max(Date.now() + RETRY_BACKOFF_MS, failure.rateLimitedUntil ?? 0);
+}
+
+/** The active values of a picklist field in an already-loaded field list; [] if it is not a picklist. */
+function activePicklistValues(fields: FieldInfo[], fieldName: string): PicklistValue[] {
+  const field = fields.find(f => f.name.toLowerCase() === fieldName.toLowerCase());
+  return field?.isPickList && field.picklistValues
+    ? field.picklistValues.filter(v => v.isActive !== false)
+    : [];
 }
 
 interface CachedFields {
@@ -399,11 +413,21 @@ export class PicklistCache {
     fieldName: string
   ): Promise<{ values: PicklistValue[]; unavailable?: FieldsUnavailable }> {
     const { fields, unavailable } = await this.lookupFields(entityType);
-    const field = fields.find(f => f.name.toLowerCase() === fieldName.toLowerCase());
-    const values = field?.isPickList && field.picklistValues
-      ? field.picklistValues.filter(v => v.isActive !== false)
-      : [];
+    const values = activePicklistValues(fields, fieldName);
     return unavailable ? { values, unavailable } : { values };
+  }
+
+  /**
+   * Active picklist values for several fields of one entity type, all taken
+   * from a single field-info lookup. Separate getPicklistValues calls for the
+   * same entity can straddle a refresh (one waits for it, another is served
+   * the old copy), so callers that pair values from different fields, such as
+   * the note type and publish option of a ticket card, use this instead.
+   * Results are in the order of fieldNames.
+   */
+  async getPicklistValueSets(entityType: string, fieldNames: string[]): Promise<PicklistValue[][]> {
+    const { fields } = await this.lookupFields(entityType);
+    return fieldNames.map(name => activePicklistValues(fields, name));
   }
 
   /**
@@ -446,7 +470,7 @@ export class PicklistCache {
       this.logger.error(`Failed to load field info for ${entityType}${status !== undefined ? ` (HTTP ${status})` : ''}:`, error);
       const unavailable: FieldsUnavailable = status !== undefined ? { status } : {};
       if (error instanceof AutotaskRateLimitError) {
-        unavailable.rateLimitedUntil = Date.now() + error.retryAfterSeconds * 1000;
+        unavailable.rateLimitedUntil = Date.now() + Math.max(error.retryAfterSeconds * 1000, RETRY_BACKOFF_MS);
       }
       return { fields: [], unavailable };
     }

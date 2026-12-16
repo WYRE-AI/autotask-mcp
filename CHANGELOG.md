@@ -40,7 +40,7 @@
 
   The HMAC key is created on first use because Workers forbid random values at startup.
 
-  Rate-limited picklist lookups now tell callers how long to wait before retrying once. A subsequent failure preserves any longer `Retry-After` deadline. A caller whose wait for an in-flight load times out reuses fresh cached fields when available.
+  Rate-limited picklist lookups now tell callers how long to wait before retrying once. The wait reported is the one the cache enforces: the later of Autotask's `Retry-After` and the 30 s backoff, so a 1 s `Retry-After` is reported as 30 s. A subsequent failure preserves any longer `Retry-After` deadline. A caller whose wait for an in-flight load times out reuses fresh cached fields when available.
 
 - **Company and resource name cache isolation.** The shared name cache (`tenantCacheStore`) now uses the same credential HMAC as the picklist cache in place of the username alone.
 
