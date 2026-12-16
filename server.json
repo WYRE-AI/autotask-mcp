@@ -44,6 +44,13 @@
           "format": "string"
         },
         {
+          "name": "CHANGE_RECEIPTS",
+          "description": "Change receipt pilot mode (off, header, or on)",
+          "isRequired": false,
+          "default": "off",
+          "format": "string"
+        },
+        {
           "name": "MCP_TRANSPORT",
           "description": "Transport mode for the server. Set to 'stdio' for local CLI use; the image defaults to 'http' for gateway hosting.",
           "isRequired": false,

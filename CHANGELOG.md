@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- **Inline note images** (#316). The note-attachment tool descriptions and docs no longer claim that images pasted into a note are reachable. Autotask's REST API returns only the plain text of a Rich Text note, and pasted images get no attachment record. `autotask_search_ticket_notes` now adds `contentMayBeInlineOnly: true` to notes whose `description` is empty or whitespace-only, with no extra API calls.
+
 ### Documentation
 
 - **Impersonation docs** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). The README's acting-user section now has:
@@ -17,6 +21,10 @@
 - **v2.42.0: per-connection opt-in.** `X-Autotask-Impersonate-Acting-User: on`, trusted only after `X-Gateway-S2S` verifies (#385).
 
 ### Added
+
+- **`autotask_revert_ticket_update`.** Restores ticket fields from a change receipt using PATCH only. Refuses on conflict and is unavailable in Autotask zone DE1.
+- **Change receipt opt-in.** `CHANGE_RECEIPTS` accepts `off` (default), `header`, and `on`. The `X-Conduit-Change-Receipts` header is trusted only on S2S-verified gateway requests.
+- **Change receipt metadata.** Ticket updates, checklist-item updates, and ticket-note creation can emit receipts at `result._meta["ai.wyre/receipt"]`.
 
 - **Per-connection opt-in to acting-user impersonation** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). In gateway mode, `X-Autotask-Impersonate-Acting-User: on` (also `true`/`1`) turns on acting-user impersonation for that request's connection, alongside the global `AUTOTASK_IMPERSONATE_ACTING_USER`. Conduit sets it from the Autotask connection's stored setting. Like `X-Conduit-Acting-User-Email`, it is honored only after `X-Gateway-S2S` verifies. Without it (and without the env flag) writes run as the API user. The permission-500 retry as the API user still applies.
 
@@ -37,6 +45,8 @@
 - **Company and resource name cache isolation.** The shared name cache (`tenantCacheStore`) now uses the same credential HMAC as the picklist cache in place of the username alone.
 
 - The company and resource name store is capped at 500 credential sets and drops entries idle for more than two hours.
+
+- **`autotask_create_contact` failed on every call.** `createContact()` sent `POST /Contacts`, which is not a create route: Autotask answers with an IIS HTML 404 ("404 - File or directory not found."). Contacts are created through their parent company, so the create now goes to `POST /Companies/{companyID}/Contacts` via `childCreate()`, the same route pattern as tasks, phases, notes and charges. `isActive` is a required integer on the Contact entity and was never sent; it now defaults to `1`, and the tool accepts an optional boolean `isActive`. `companyID` is checked before any network call: a missing, empty or non-integer value fails with a clear error instead of being coerced to `0`, the root company. There is no fallback to `POST /Contacts`: on a write, a 404 can mean the parent company doesn't exist. Adds `tests/contact-create-child-route.test.ts`.
 
 - **The HTTP transport no longer exits on a malformed request (WYREAI-741).** The request
   target was parsed against the client-supplied `Host` header, and a value that does not parse
@@ -62,6 +72,8 @@
 
 ### Added
 
+- **`queueID`, `ticketCategory`, `ticketType` and `source` on `autotask_update_ticket`.** An agent triaging a ticket could not move it to another queue: `queueID` was already in `TICKET_WRITABLE_FIELDS`, so the payload builder would have sent it, but the update tool's input schema didn't advertise it, so MCP clients never offered or sent it. The same gap hid the other triage picklists. All four are now optional numbers with the same descriptions as on `autotask_create_ticket`. `companyID`, `billingCodeID` and `projectID` stay off the update schema on purpose: they re-home or re-bill an existing ticket, which is not a triage step. `tests/update-ticket-queue.test.ts` pins the schema and asserts the fields reach the `PATCH /Tickets` body.
+
 - **`autotask_get_company`** ([WYREAI-584](https://linear.app/wyre-ai/issue/WYREAI-584)). `autotask_search_companies` returns only a compact summary, and there was no way to read one company in full. The new read-only tool does `GET /Companies/{companyID}` (0 is the root company) and returns the whole record, including `classification`, `companyType`, `ownerResourceID`, address and custom fields (UDFs). A `picklistLabels` object adds the label for each picklist value on the record (e.g. `{ "companyType": "Customer", "classification": "Gold" }`), including inactive values; raw IDs are kept. The label lookup is best-effort and capped at 5 seconds: if it fails or stalls, the call still returns the raw record, and an empty field-info result is not cached. A timed-out label lookup is cancelled (it aborts its HTTP request, including the zone lookup when the zone isn't cached yet, and frees its concurrency slot) and is not cached. `autotask_execute_tool` now applies the same `companyId` alias normalization and not-found handling to nested calls as direct calls do.
 - **`autotask_update_opportunity`**. Opportunities could be created and read but not changed, so a deal's stage, status, revenue, cost or custom fields could only be corrected in the Autotask UI. The new tool PATCHes `/Opportunities` with only the fields provided. It exposes the per-period revenue and cost fields (`onetimeRevenue`, `monthlyCost`, …) alongside `amount`/`cost`, and takes `userDefinedFields`. Verified live: Autotask derives the totals from the per-period fields, and setting `amount` or `cost` directly collapses the breakdown into one-time and clears recurring revenue/cost, so the schema steers callers to the per-period fields. `useQuoteTotals: true` is accepted even with no quote attached and zeroes every revenue and cost field; the schema says so. Zero is kept as a real value (status 0 is Not Ready To Buy), the `ownerResourceId`/`contactId` spellings from `autotask_create_opportunity` are accepted, and a call with no updatable fields fails before reaching Autotask.
 - **Ticket note attachments (read-only)**. Attachments and pasted images on a ticket **note** — files and screenshots pasted directly into an internal note in the Autotask UI — were previously invisible: only ticket-level attachments were reachable, and a note carrying one or more images looked like an empty note (`description: ""`). `autotask_get_ticket_note_attachment` / `autotask_search_ticket_note_attachments` mirror the existing ticket-attachment tool pair exactly, including the `includeData`/`maxInlineBase64Bytes`/`dataOmittedReason` contract, against the `TicketNoteAttachments` entity (verified live against Autotask's own `/TicketNoteAttachments/entityInformation/fields` — the top-level endpoint populates `data`, the child endpoint does not, same split as ticket attachments). Fixes #297.
@@ -71,6 +83,8 @@
   - `autotask_get_contract_recurring_lines` — one-call roll-up per contract: every active line joined to the catalog (service name, vendor, billing period) and normalized to a monthly total, for MRR reporting and licensing reconciliation. Period types that cannot be resolved from the `Services.periodType` picklist are reported in `unresolvedPeriodTypes` instead of guessed.
 
 ### Changed
+
+- **Tool response metadata.** `tools/call` responses now pass through `_meta`. With receipts enabled, ticket updates make one GET before the write and one GET after it.
 
 - **Migrated from `@modelcontextprotocol/sdk` v1 to the v2 SDK (`@modelcontextprotocol/server` + `@modelcontextprotocol/node` 2.0.0-beta.5) with dual-era serving.** All three entrypoints now consume one shared per-request server factory (`AutotaskMcpServer.requestFactory()`), so the tool/resource/prompt surface can never drift between protocol eras:
   - **stdio** is served via `serveStdio(factory)` — the opening handshake pins the connection to its era (classic 2025 `initialize` or modern 2026-07-28).

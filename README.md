@@ -7,7 +7,7 @@
 
 **Give your AI assistant direct access to Autotask.** Search tickets, create time entries, look up companies, manage projects — all through natural language. No more copy-pasting between browser tabs and chat windows.
 
-This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects Claude (or any MCP-compatible AI) to your Autotask PSA environment. Your AI assistant gets 102 tools covering the operations MSP teams use daily: ticket triage, time logging, company lookups, project management, billing review, and more.
+This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects Claude (or any MCP-compatible AI) to your Autotask PSA environment. Your AI assistant gets 112 tools covering the operations MSP teams use daily: ticket triage, time logging, company lookups, project management, billing review, and more.
 
 If you run an MSP on Autotask and you're tired of the context-switching tax, this is for you.
 
@@ -56,7 +56,7 @@ See [Installation](#installation) for Docker and from-source methods.
 
 - **🔌 MCP Protocol Compliance**: Full support for MCP resources and tools
 - **🎴 Interactive Ticket Card (MCP Apps)**: `autotask_get_ticket_details` renders as an interactive card in MCP Apps hosts (Claude Desktop/web) with an in-card "Add note" round-trip; neutral theme by default, brandable via `MCP_BRAND_*` env vars. In every host, the text the assistant reads carries the full ticket: description, contact, linked configuration item, custom fields (UDFs), recent notes and the complete record as JSON
-- **🛠️ Comprehensive API Coverage**: 102 tools spanning companies, contacts, tickets, projects, billing items, time entries, notes, attachments, and more
+- **🛠️ Comprehensive API Coverage**: 112 tools spanning companies, contacts, tickets, projects, billing items, time entries, notes, attachments, and more
 - **🔍 Advanced Search**: Powerful search capabilities with filters across all entities
 - **📝 CRUD Operations**: Create, read, update operations for core Autotask entities
 - **🔄 ID-to-Name Mapping**: Automatic resolution of company and resource IDs to human-readable names
@@ -431,7 +431,7 @@ Resources provide read-only access to Autotask data:
 
 ### Tools
 
-The server provides 102 tools for interacting with Autotask:
+The server provides 112 tools for interacting with Autotask:
 
 #### Company Operations
 - `autotask_search_companies` - Search companies with filters
@@ -447,6 +447,7 @@ The server provides 102 tools for interacting with Autotask:
 - `autotask_search_tickets` - Search tickets with filters
 - `autotask_get_ticket_details` - Get a ticket by ID: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs), recent notes and the full record (`fullDetails: true` for untruncated text and all UDFs)
 - `autotask_create_ticket` - Create new ticket
+- `autotask_revert_ticket_update` - Restore ticket fields from a change receipt after checking for conflicts
 
 #### Time Entry Operations
 - `autotask_create_time_entry` - Log time entry
@@ -472,8 +473,10 @@ The server provides 102 tools for interacting with Autotask:
 #### Attachment Operations
 - `autotask_get_ticket_attachment` - Get ticket attachment
 - `autotask_search_ticket_attachments` - Search ticket attachments
-- `autotask_get_ticket_note_attachment` - Get an attachment on a ticket note (e.g. a pasted screenshot)
-- `autotask_search_ticket_note_attachments` - Search attachments on a ticket note
+- `autotask_get_ticket_note_attachment` - Get a file uploaded as an attachment to a ticket note
+- `autotask_search_ticket_note_attachments` - Search files uploaded as attachments to a ticket note
+
+> **Inline (pasted) note images can't be retrieved.** Autotask's REST API returns only the plain-text version of a Rich Text note, and images pasted into a note's body get no attachment record. `autotask_search_ticket_notes` marks notes whose text comes back empty with `contentMayBeInlineOnly: true`; open those in the Autotask UI. See Autotask's [Rich Text field notes](https://www.autotask.net/help/developerhelp/Content/APIs/REST/Entities/_EntitiesOverview.htm).
 
 #### Financial Operations
 - `autotask_get_expense_report` / `autotask_search_expense_reports` / `autotask_create_expense_report`
@@ -737,6 +740,7 @@ npm test -- tests/autotask-service.test.ts
 | `AUTOTASK_SECRET` | ✅ | - | Autotask API secret key |
 | `AUTOTASK_INTEGRATION_CODE` | ✅ | - | Autotask integration code |
 | `AUTOTASK_API_URL` | ❌ | Auto-detected | Autotask API endpoint URL |
+| `CHANGE_RECEIPTS` | ❌ | `off` | Change receipt pilot mode (`off`, `header`, or `on`) |
 | `AUTOTASK_IMPERSONATE_ACTING_USER` | ❌ | unset (off) | Gateway mode. `true` or `1` turns on [acting-user impersonation](#acting-user-impersonation) for **every** tenant. Leave it unset and opt in per connection with `X-Autotask-Impersonate-Acting-User: on`. |
 | `AUTOTASK_IMPERSONATION_CACHE_TTL_MS` | ❌ | `900000` | How long an acting-user email → resource match is cached (per tenant and email). |
 | `AUTOTASK_IMPERSONATION_MISS_TTL_MS` | ❌ | `300000` | How long a no-match, ambiguous or inactive lookup is cached. |
@@ -765,6 +769,14 @@ npm test -- tests/autotask-service.test.ts
 
 - `simple`: Human-readable console output
 - `json`: Structured JSON output (recommended for production)
+
+## Change receipts (pilot)
+
+Set `CHANGE_RECEIPTS=on` for stdio or self-hosted single-tenant deployments, or use `CHANGE_RECEIPTS=header` to opt in per request with `X-Conduit-Change-Receipts: 1` through an S2S-verified gateway. The default is `off`.
+
+Successful ticket updates, checklist item updates, and ticket note creation can include a receipt in `result._meta["ai.wyre/receipt"]`. Ticket update receipts can provide arguments for `autotask_revert_ticket_update`, which checks the current ticket for conflicts before restoring fields. Undo is unavailable on Autotask zone DE1.
+
+See the [change receipt contract](docs/CHANGE_RECEIPTS.md) for the schema, digest, and revert behavior.
 
 ## Rate Limits
 

@@ -164,10 +164,20 @@ description: Example prompts for adding and searching notes and attachments.
 
 ## Ticket Note Attachments
 
-A ticket note's `description` can be empty even when the note carries real content — a screenshot,
-scanned document, or chart pasted directly into the note in the Autotask UI shows up as an
-attachment on the **note**, not on the ticket itself. Use these tools when a note from
-`autotask_search_ticket_notes` looks unhelpfully empty.
+Files **uploaded** as attachments to a ticket note live on the **note**, not on the ticket itself.
+Use these tools to list and read them.
+
+:::caution[Inline (pasted) images can't be retrieved]
+Autotask's REST API returns only the plain-text version of a Rich Text note. Images pasted
+directly into a note's body in the Autotask UI get no attachment record, so no tool can return
+them, and the note's `description` holds only the text typed around them (often nothing). See
+Autotask's [Rich Text field notes](https://www.autotask.net/help/developerhelp/Content/APIs/REST/Entities/_EntitiesOverview.htm).
+
+To make this visible, `autotask_search_ticket_notes` adds `contentMayBeInlineOnly: true` to any
+note whose `description` is empty or whitespace-only. Treat such a note as "content may only be
+visible in the Autotask UI", not as "no data". If the content matters to an agent, upload the
+image as an attachment or add a short text summary to the note.
+:::
 
 ### Search attachments on a ticket note
 
@@ -200,4 +210,4 @@ attachment on the **note**, not on the ticket itself. Use these tools when a not
 **Prompt:**
 > "Get attachment 61001 from note 55001, and read the image"
 
-**What happens:** The server calls `autotask_get_ticket_note_attachment` with `ticketNoteId: 55001`, `attachmentId: 61001`, and `includeData: true` — returning the base64-encoded file bytes so the model can actually read the pasted screenshot.
+**What happens:** The server calls `autotask_get_ticket_note_attachment` with `ticketNoteId: 55001`, `attachmentId: 61001`, and `includeData: true` — returning the base64-encoded file bytes so the model can actually read the uploaded screenshot.

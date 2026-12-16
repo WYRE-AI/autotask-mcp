@@ -16,6 +16,7 @@ description: Configure credentials, transport, and server options.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AUTOTASK_API_URL` | Auto-detected | Override the Autotask API zone URL |
+| `CHANGE_RECEIPTS` | `off` | Change receipt pilot mode (`off`, `header`, or `on`) |
 | `MCP_TRANSPORT` | `stdio` | Transport type: `stdio` or `http` |
 | `MCP_HTTP_PORT` | `8080` | Port for HTTP transport |
 | `MCP_HTTP_HOST` | `0.0.0.0` when `CONDUIT_S2S_SECRET` is set; `127.0.0.1` otherwise | Bind address for HTTP. A configured secret honors this. `MCP_ALLOW_INSECURE_DEV=1` forces `127.0.0.1`. |
