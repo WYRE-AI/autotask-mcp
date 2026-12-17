@@ -3254,13 +3254,20 @@ export class AutotaskService {
   }
 
   /** POST /Products. Returns the new product's ID. */
-  /** A company's locations (CompanyLocations), active or not, for the duplicate check. */
+  /** The most company locations the duplicate check reads; a company with more is refused. */
+  static readonly COMPANY_LOCATION_CHECK_LIMIT = 5000;
+
+  /**
+   * A company's locations (CompanyLocations), active or not, for the duplicate check. Reads up to
+   * COMPANY_LOCATION_CHECK_LIMIT + 1 rows (query pages through them), so a caller can tell the list
+   * was cut short and refuse instead of trusting an incomplete check.
+   */
   async listCompanyLocations(companyId: number): Promise<Array<Record<string, unknown>>> {
     const http = await this.ensureClient();
     return http.query<Record<string, unknown>>(
       'CompanyLocations',
       [{ op: 'eq', field: 'companyID', value: companyId }],
-      { maxRecords: 500 }
+      { maxRecords: AutotaskService.COMPANY_LOCATION_CHECK_LIMIT + 1 }
     );
   }
 

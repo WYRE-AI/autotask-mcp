@@ -587,7 +587,20 @@ async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): 
     return { canCreate: false, problems: [`Company ${companyID} was not found.`], existing: [], company: null, body: null };
   }
   const companyInfo = { id: companyID, name: (company as Record<string, any>).companyName };
-  const existing = (await s.listCompanyLocations(companyID))
+  const all = await s.listCompanyLocations(companyID);
+  if (all.length > AutotaskService.COMPANY_LOCATION_CHECK_LIMIT) {
+    return {
+      canCreate: false,
+      problems: [
+        `Company ${companyID} has more than ${AutotaskService.COMPANY_LOCATION_CHECK_LIMIT} locations, so the duplicate-name check ` +
+          'could not read them all. Add this location in Autotask instead.',
+      ],
+      existing: [],
+      company: { id: companyID, name: (company as Record<string, any>).companyName },
+      body: null,
+    };
+  }
+  const existing = all
     .filter(l => locationKey(l.name) === locationKey(name))
     .map(l => ({ id: l.id, name: l.name, city: l.city, isActive: l.isActive, isPrimary: l.isPrimary }));
   for (const l of existing) {

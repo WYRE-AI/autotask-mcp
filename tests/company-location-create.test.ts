@@ -123,6 +123,18 @@ describe('autotask_create_company_location', () => {
     expect(JSON.stringify(parse(result))).toMatch(/Location 5 \\"geelong office\\" \(inactive\) already exists/);
   });
 
+  test('refuses when the company has more locations than the check can read', async () => {
+    const many = Array.from({ length: 5001 }, (_, i) => ({ id: i + 1, name: `Site ${i + 1}`, isActive: true }));
+    const fetchMock = withDefault(mockFetch(
+      okResponse({ item: COMPANY }),
+      okResponse({ items: many, pageDetails: { nextPageUrl: null } }),
+    ));
+    const result = await handler().callTool('autotask_create_company_location', ARGS);
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/619/Locations`);
+    expect(result.content[0].text).toMatch(/more than 5000 locations/);
+  });
+
   test('refuses an unknown company without creating', async () => {
     const fetchMock = withDefault(mockFetch(okResponse({ item: null })));
     const result = await handler().callTool('autotask_create_company_location', ARGS);
