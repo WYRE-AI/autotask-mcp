@@ -546,6 +546,81 @@ async function planProduct(s: AutotaskService, a: Record<string, any>): Promise<
   return { canCreate: problems.length === 0, problems, existing, body };
 }
 
+interface LocationPlan {
+  canCreate: boolean;
+  problems: string[];
+  existing: Record<string, unknown>[];
+  company: { id: number; name?: string } | null;
+  body: Record<string, unknown> | null;
+}
+
+/** The optional text fields autotask_create_company_location accepts, as Autotask names them. */
+const LOCATION_TEXT_FIELDS = ['address1', 'address2', 'city', 'state', 'postalCode', 'phone', 'alternatePhone1', 'fax', 'description'] as const;
+
+const locationKey = (v: unknown): string => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').toLowerCase() : '');
+
+/**
+ * What autotask_create_company_location would send, shared with autotask_check_company_location so
+ * the check refuses exactly what the create would. Bad arguments, an unknown company and a location
+ * with the same name at that company (any case, active or not) are problems; a failed API call throws.
+ */
+async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): Promise<LocationPlan> {
+  const problems: string[] = [];
+  const companyID = a.companyID;
+  if (typeof companyID !== 'number' || !Number.isInteger(companyID) || companyID < 0) {
+    problems.push(`companyID is required and must be a non-negative integer (got ${JSON.stringify(companyID)}).`);
+  }
+  const name = typeof a.name === 'string' ? a.name.trim().replace(/\s+/g, ' ') : '';
+  if (!name) problems.push('name is required and must be a non-empty string.');
+  for (const f of LOCATION_TEXT_FIELDS) {
+    if (a[f] !== undefined && typeof a[f] !== 'string') problems.push(`${f} must be a string.`);
+  }
+  if (a.countryID !== undefined && (typeof a.countryID !== 'number' || !Number.isInteger(a.countryID) || a.countryID <= 0)) {
+    problems.push(`countryID must be a positive integer (got ${JSON.stringify(a.countryID)}).`);
+  }
+  if (a.isPrimary !== undefined && typeof a.isPrimary !== 'boolean') problems.push('isPrimary must be true or false.');
+  if (problems.length > 0) return { canCreate: false, problems, existing: [], company: null, body: null };
+
+  const company = await s.getCompany(companyID);
+  // Autotask can answer an unknown ID with { item: null }, which the shared get() returns as is.
+  if (!company || typeof (company as Record<string, any>).id !== 'number') {
+    return { canCreate: false, problems: [`Company ${companyID} was not found.`], existing: [], company: null, body: null };
+  }
+  const companyInfo = { id: companyID, name: (company as Record<string, any>).companyName };
+  const all = await s.listCompanyLocations(companyID);
+  if (all.length > AutotaskService.COMPANY_LOCATION_CHECK_LIMIT) {
+    return {
+      canCreate: false,
+      problems: [
+        `Company ${companyID} has more than ${AutotaskService.COMPANY_LOCATION_CHECK_LIMIT} locations, so the duplicate-name check ` +
+          'could not read them all. Add this location in Autotask instead.',
+      ],
+      existing: [],
+      company: { id: companyID, name: (company as Record<string, any>).companyName },
+      body: null,
+    };
+  }
+  const existing = all
+    .filter(l => locationKey(l.name) === locationKey(name))
+    .map(l => ({ id: l.id, name: l.name, city: l.city, isActive: l.isActive, isPrimary: l.isPrimary }));
+  for (const l of existing) {
+    problems.push(
+      `Location ${l.id} "${l.name}"${l.isActive === false ? ' (inactive)' : ''} already exists at company ${companyID}. ` +
+        'No create is needed; use a different name for a new location.'
+    );
+  }
+
+  const body: Record<string, unknown> = { name, isActive: true, isPrimary: a.isPrimary === true };
+  for (const f of LOCATION_TEXT_FIELDS) {
+    if (typeof a[f] === 'string' && a[f].trim() !== '') body[f] = a[f].trim();
+  }
+  // Without a countryID the location takes the company's country, as the Autotask UI does.
+  const companyCountry = (company as Record<string, any>).countryID;
+  if (a.countryID !== undefined) body.countryID = a.countryID;
+  else if (typeof companyCountry === 'number') body.countryID = companyCountry;
+  return { canCreate: problems.length === 0, problems, existing, company: companyInfo, body };
+}
+
 /** noteType / publish for the merge notes, when the caller gave them. */
 function noteOptions(a: Record<string, any>): { noteType?: number; publish?: number } {
   const out: { noteType?: number; publish?: number } = {};
@@ -2957,6 +3032,46 @@ export class AutotaskToolHandler {
         return {
           result: { created: true, product: compactProduct({ ...plan!.body, id: id! }) },
           message: `Created product ${id!} "${plan!.body.name}". Set it on configuration items with autotask_update_configuration_item.`,
+        };
+      }],
+
+      // Company locations
+      ['autotask_check_company_location', async (a) => {
+        // Read-only. Problems come back as canCreate false (an approval guard reads it).
+        const plan = await planCompanyLocation(s, a);
+        return {
+          result: { canCreate: plan.canCreate, problems: plan.problems, existing: plan.existing, company: plan.company, wouldSend: plan.body },
+          message: plan.canCreate
+            ? 'autotask_create_company_location would create this location. Nothing was created.'
+            : `autotask_create_company_location would not create this location: ${plan.problems.join(' ')}`,
+        };
+      }],
+      ['autotask_create_company_location', async (a) => {
+        let plan: LocationPlan;
+        try {
+          plan = await planCompanyLocation(s, a);
+        } catch (e) {
+          withVendorHint(e, 'Nothing was created: the duplicate check failed before the create was sent.');
+        }
+        if (!plan!.canCreate || !plan!.body || !plan!.company) {
+          if (plan!.existing.length > 0) {
+            return { result: { created: false, existing: plan!.existing }, message: `No create needed: ${plan!.problems.join(' ')}` };
+          }
+          throw new Error(`Nothing was created. ${plan!.problems.join(' ')}`);
+        }
+        let id: number;
+        try {
+          id = await s.createCompanyLocation(plan!.company.id, plan!.body);
+        } catch (e) {
+          withVendorHint(
+            e,
+            `Creating a location needs company edit rights in the API user's security level. Sent POST /Companies/${plan!.company.id}/Locations with ${JSON.stringify(plan!.body)}.`
+          );
+        }
+        const where = plan!.company.name ? `${plan!.company.name} (${plan!.company.id})` : `company ${plan!.company.id}`;
+        return {
+          result: { created: true, location: { id: id!, companyID: plan!.company.id, ...plan!.body } },
+          message: `Created location ${id!} "${plan!.body.name}" at ${where}${plan!.body.isPrimary ? ' as its primary location' : ''}.`,
         };
       }],
 

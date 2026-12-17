@@ -3254,6 +3254,34 @@ export class AutotaskService {
   }
 
   /** POST /Products. Returns the new product's ID. */
+  /** The most company locations the duplicate check reads; a company with more is refused. */
+  static readonly COMPANY_LOCATION_CHECK_LIMIT = 5000;
+
+  /**
+   * A company's locations (CompanyLocations), active or not, for the duplicate check. Reads up to
+   * COMPANY_LOCATION_CHECK_LIMIT + 1 rows (query pages through them), so a caller can tell the list
+   * was cut short and refuse instead of trusting an incomplete check.
+   */
+  async listCompanyLocations(companyId: number): Promise<Array<Record<string, unknown>>> {
+    const http = await this.ensureClient();
+    return http.query<Record<string, unknown>>(
+      'CompanyLocations',
+      [{ op: 'eq', field: 'companyID', value: companyId }],
+      { maxRecords: AutotaskService.COMPANY_LOCATION_CHECK_LIMIT + 1 }
+    );
+  }
+
+  /**
+   * Create a company location. CompanyLocations is a child of Companies, so it is created through
+   * POST /Companies/{companyID}/Locations.
+   */
+  async createCompanyLocation(companyId: number, location: Record<string, unknown>): Promise<number> {
+    const http = await this.ensureClient();
+    const id = await http.childCreate('Companies', companyId, 'Locations', { ...location, companyID: companyId });
+    this.logger.info(`Created company location ${id} for company ${companyId}`);
+    return id;
+  }
+
   async createProduct(product: Record<string, unknown>): Promise<number> {
     const http = await this.ensureClient();
     const id = await http.create('Products', product);

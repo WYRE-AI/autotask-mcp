@@ -136,6 +136,22 @@ export const ADD_ATTACHMENTS_MAX_FILES = 10;
  */
 export const ADD_ATTACHMENTS_MAX_TOTAL_BYTES = 5_000_000;
 
+const COMPANY_LOCATION_PROPERTIES = {
+  companyID: { type: 'number', description: 'Company ID the location belongs to' },
+  name: { type: 'string', description: 'Location name, unique within the company (for example "Head Office", "Geelong")' },
+  address1: { type: 'string', description: 'Street address line 1' },
+  address2: { type: 'string', description: 'Street address line 2' },
+  city: { type: 'string', description: 'City or suburb' },
+  state: { type: 'string', description: 'State, e.g. VIC' },
+  postalCode: { type: 'string', description: 'Postcode' },
+  countryID: { type: 'number', description: 'Autotask country ID. Defaults to the company' + "'s" + ' country.' },
+  phone: { type: 'string', description: 'Main phone number' },
+  alternatePhone1: { type: 'string', description: 'Alternate phone number' },
+  fax: { type: 'string' },
+  description: { type: 'string', description: 'Notes about the location' },
+  isPrimary: { type: 'boolean', description: 'Make this the company' + "'s" + ' primary location (default false). Autotask then stops treating the current primary as primary.' },
+} as const;
+
 const PRODUCT_CREATE_PROPERTIES = {
   name: { type: 'string', description: 'Product name, as it shows in Autotask (for example "FUJIFILM Apeos C2450 S")' },
   manufacturerName: {
@@ -2603,6 +2619,24 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     }
   },
   {
+    name: 'autotask_check_company_location',
+    description:
+      'Read-only. Checks a company location exactly as autotask_create_company_location would, without creating it: ' +
+      'canCreate, the problems that would stop it, the company, and any location at that company with the same name ' +
+      '(any case, active or not). Changes nothing.',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: COMPANY_LOCATION_PROPERTIES, required: ['companyID', 'name'] },
+  },
+  {
+    name: 'autotask_create_company_location',
+    description:
+      'Create a location (site address) for a company. Checks first: if the company already has a location with the ' +
+      'same name (any case, active or not), nothing is created and that location is returned. Without countryID the ' +
+      'location takes the company' + "'s" + ' country. Run autotask_check_company_location first to show what will be created.',
+    annotations: { title: 'Create company location', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: { type: 'object', properties: COMPANY_LOCATION_PROPERTIES, required: ['companyID', 'name'] },
+  },
+  {
     name: 'autotask_check_product',
     description:
       'Read-only. Checks a product exactly as autotask_create_product would, without creating it: canCreate, ' +
@@ -4064,8 +4098,8 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
     tools: ['autotask_test_connection', 'autotask_list_queues', 'autotask_list_ticket_statuses', 'autotask_list_ticket_priorities', 'autotask_list_billing_codes', 'autotask_get_field_info']
   },
   companies: {
-    description: 'Search, create, and update companies',
-    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration']
+    description: 'Search, create, and update companies; add company locations',
+    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location']
   },
   contacts: {
     description: 'Search and create contacts',
