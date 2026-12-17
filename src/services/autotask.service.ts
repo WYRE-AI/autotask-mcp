@@ -3254,6 +3254,27 @@ export class AutotaskService {
   }
 
   /** POST /Products. Returns the new product's ID. */
+  /** A company's locations (CompanyLocations), active or not, for the duplicate check. */
+  async listCompanyLocations(companyId: number): Promise<Array<Record<string, unknown>>> {
+    const http = await this.ensureClient();
+    return http.query<Record<string, unknown>>(
+      'CompanyLocations',
+      [{ op: 'eq', field: 'companyID', value: companyId }],
+      { maxRecords: 500 }
+    );
+  }
+
+  /**
+   * Create a company location. CompanyLocations is a child of Companies, so it is created through
+   * POST /Companies/{companyID}/Locations.
+   */
+  async createCompanyLocation(companyId: number, location: Record<string, unknown>): Promise<number> {
+    const http = await this.ensureClient();
+    const id = await http.childCreate('Companies', companyId, 'Locations', { ...location, companyID: companyId });
+    this.logger.info(`Created company location ${id} for company ${companyId}`);
+    return id;
+  }
+
   async createProduct(product: Record<string, unknown>): Promise<number> {
     const http = await this.ensureClient();
     const id = await http.create('Products', product);
