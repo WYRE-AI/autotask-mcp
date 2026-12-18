@@ -666,8 +666,14 @@ async function planCompanyLocationUpdate(s: AutotaskService, a: Record<string, a
   if (diff.length === 0) problems.push(`Nothing to change: location ${id} already has these values.`);
   if (typeof changes.name === 'string') {
     const companyID = location.companyID as number;
-    const clash = (await s.listCompanyLocations(companyID))
-      .find(l => l.id !== id && locationKey(l.name) === locationKey(changes.name));
+    const all = await s.listCompanyLocations(companyID);
+    if (all.length > AutotaskService.COMPANY_LOCATION_CHECK_LIMIT) {
+      problems.push(
+        `Company ${companyID} has more than ${AutotaskService.COMPANY_LOCATION_CHECK_LIMIT} locations, so the duplicate-name ` +
+          'check could not read them all. Rename this location in Autotask instead.'
+      );
+    }
+    const clash = all.find(l => l.id !== id && locationKey(l.name) === locationKey(changes.name));
     if (clash) problems.push(`Location ${clash.id} "${clash.name}" at company ${companyID} already has that name.`);
   }
   return { problems, location, changes, diff };

@@ -201,6 +201,15 @@ describe('autotask_update_company_location', () => {
     expect(result.content[0].text).toMatch(/Location 503 .*Perth.* at company 619 already has that name/);
   });
 
+  test('refuses a rename when the company has more locations than the check can read', async () => {
+    const many = Array.from({ length: 5001 }, (_, i) => ({ id: i + 1000, name: `Site ${i}`, isActive: true }));
+    const fetchMock = withDefault(mockFetch(okResponse({ item: LOC }), okResponse({ items: many, pageDetails: { nextPageUrl: null } })));
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, name: 'New name' });
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    expect(result.content[0].text).toMatch(/more than 5000 locations/);
+  });
+
   test('refuses an unknown location', async () => {
     const fetchMock = withDefault(mockFetch(okResponse({ item: null })));
     const result = await handler().callTool('autotask_update_company_location', { id: 999, state: 'VIC' });
