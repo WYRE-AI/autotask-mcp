@@ -621,6 +621,64 @@ async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): 
   return { canCreate: problems.length === 0, problems, existing, company: companyInfo, body };
 }
 
+/**
+ * What autotask_update_company_location would change: the location (looked up by ID, which gives its
+ * company), each given field's old and new value, and a duplicate-name check when the name changes.
+ * Fields given with their current value are left out; nothing left to change is a problem.
+ */
+async function planCompanyLocationUpdate(s: AutotaskService, a: Record<string, any>): Promise<{
+  problems: string[]; location: Record<string, unknown> | null; changes: Record<string, unknown>;
+  diff: Array<{ field: string; from: unknown; to: unknown }>;
+}> {
+  const problems: string[] = [];
+  const id = a.id;
+  if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) {
+    return { problems: [`id is required and must be a positive integer location ID (got ${JSON.stringify(id)}).`], location: null, changes: {}, diff: [] };
+  }
+  const wanted: Record<string, unknown> = {};
+  for (const f of LOCATION_TEXT_FIELDS) {
+    if (a[f] === undefined) continue;
+    if (typeof a[f] !== 'string') { problems.push(`${f} must be a string.`); continue; }
+    wanted[f] = a[f].trim();
+  }
+  if (a.name !== undefined) {
+    const name = typeof a.name === 'string' ? a.name.trim().replace(/\s+/g, ' ') : '';
+    if (!name) problems.push('name must be a non-empty string.'); else wanted.name = name;
+  }
+  if (a.countryID !== undefined) {
+    if (typeof a.countryID !== 'number' || !Number.isInteger(a.countryID) || a.countryID <= 0) problems.push('countryID must be a positive integer.');
+    else wanted.countryID = a.countryID;
+  }
+  for (const f of ['isPrimary', 'isActive'] as const) {
+    if (a[f] === undefined) continue;
+    if (typeof a[f] !== 'boolean') problems.push(`${f} must be true or false.`); else wanted[f] = a[f];
+  }
+  if (problems.length > 0) return { problems, location: null, changes: {}, diff: [] };
+
+  const location = await s.getCompanyLocation(id);
+  if (!location) return { problems: [`Location ${id} was not found.`], location: null, changes: {}, diff: [] };
+  const same = (x: unknown, y: unknown) => (x ?? '') === (y ?? '');
+  const changes: Record<string, unknown> = {};
+  const diff: Array<{ field: string; from: unknown; to: unknown }> = [];
+  for (const [f, v] of Object.entries(wanted)) {
+    if (!same(location[f], v)) { changes[f] = v; diff.push({ field: f, from: location[f] ?? null, to: v }); }
+  }
+  if (diff.length === 0) problems.push(`Nothing to change: location ${id} already has these values.`);
+  if (typeof changes.name === 'string') {
+    const companyID = location.companyID as number;
+    const all = await s.listCompanyLocations(companyID);
+    if (all.length > AutotaskService.COMPANY_LOCATION_CHECK_LIMIT) {
+      problems.push(
+        `Company ${companyID} has more than ${AutotaskService.COMPANY_LOCATION_CHECK_LIMIT} locations, so the duplicate-name ` +
+          'check could not read them all. Rename this location in Autotask instead.'
+      );
+    }
+    const clash = all.find(l => l.id !== id && locationKey(l.name) === locationKey(changes.name));
+    if (clash) problems.push(`Location ${clash.id} "${clash.name}" at company ${companyID} already has that name.`);
+  }
+  return { problems, location, changes, diff };
+}
+
 /** noteType / publish for the merge notes, when the caller gave them. */
 function noteOptions(a: Record<string, any>): { noteType?: number; publish?: number } {
   const out: { noteType?: number; publish?: number } = {};
@@ -3072,6 +3130,36 @@ export class AutotaskToolHandler {
         return {
           result: { created: true, location: { id: id!, companyID: plan!.company.id, ...plan!.body } },
           message: `Created location ${id!} "${plan!.body.name}" at ${where}${plan!.body.isPrimary ? ' as its primary location' : ''}.`,
+        };
+      }],
+
+      ['autotask_get_company_location', async (a) => {
+        const id = a.id;
+        if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) {
+          throw new Error(`id is required and must be a positive integer location ID (got ${JSON.stringify(id)}).`);
+        }
+        const loc = await s.getCompanyLocation(id);
+        if (!loc) throw new Error(`Location ${id} was not found.`);
+        return { result: loc, message: `Location ${id} "${loc.name}" (company ${loc.companyID})` };
+      }],
+      ['autotask_update_company_location', async (a) => {
+        let plan: Awaited<ReturnType<typeof planCompanyLocationUpdate>>;
+        try {
+          plan = await planCompanyLocationUpdate(s, a);
+        } catch (e) {
+          withVendorHint(e, 'Nothing was changed: reading the location failed.');
+        }
+        if (plan!.problems.length > 0 || !plan!.location) throw new Error(`Nothing was changed. ${plan!.problems.join(' ')}`);
+        const loc = plan!.location;
+        try {
+          await s.updateCompanyLocation(loc.companyID as number, loc.id as number, plan!.changes);
+        } catch (e) {
+          withVendorHint(e, `Sent PATCH /Companies/${loc.companyID}/Locations with ${JSON.stringify({ id: loc.id, ...plan!.changes })}.`);
+        }
+        const what = plan!.diff.map(d => `${d.field} ${JSON.stringify(d.from)} -> ${JSON.stringify(d.to)}`).join(', ');
+        return {
+          result: { updated: true, id: loc.id, companyID: loc.companyID, changes: plan!.diff },
+          message: `Updated location ${loc.id} "${loc.name}" (company ${loc.companyID}): ${what}.`,
         };
       }],
 

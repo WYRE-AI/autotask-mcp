@@ -3282,6 +3282,21 @@ export class AutotaskService {
     return id;
   }
 
+  /** One company location, or null when the ID does not exist. */
+  async getCompanyLocation(id: number): Promise<Record<string, unknown> | null> {
+    const http = await this.ensureClient();
+    const row = await http.get<Record<string, unknown>>('CompanyLocations', id);
+    // Autotask can answer an unknown ID with { item: null }, which get() returns as is.
+    return row && typeof row.id === 'number' ? row : null;
+  }
+
+  /** Update a company location through PATCH /Companies/{companyID}/Locations (it is a child of Companies). */
+  async updateCompanyLocation(companyId: number, id: number, changes: Record<string, unknown>): Promise<void> {
+    const http = await this.ensureClient();
+    await http.childUpdate('Companies', companyId, 'Locations', id, changes);
+    this.logger.info(`Updated company location ${id} for company ${companyId}`);
+  }
+
   async createProduct(product: Record<string, unknown>): Promise<number> {
     const http = await this.ensureClient();
     const id = await http.create('Products', product);

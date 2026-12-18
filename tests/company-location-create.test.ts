@@ -168,3 +168,72 @@ describe('autotask_check_company_location', () => {
     expect(out).toMatch(/"isPrimary":true/);
   });
 });
+
+describe('autotask_update_company_location', () => {
+  const LOC = { id: 502, companyID: 619, name: 'CAG - Malaga (WA)', city: 'Malaga', state: '', isActive: true };
+
+  test('reads the location, then patches only the changed field under its company', async () => {
+    const fetchMock = withDefault(mockFetch(okResponse({ item: LOC }), okResponse({ itemId: 502 })));
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, state: ' WA ', city: 'Malaga' });
+    expect(result.isError).toBeFalsy();
+    const idx = routes(fetchMock).indexOf(`PATCH ${BASE}/Companies/619/Locations`);
+    expect(idx).toBeGreaterThan(-1);
+    expect(body(fetchMock, idx)).toEqual({ id: 502, state: 'WA' });
+    expect(JSON.stringify(parse(result))).toMatch(/state \\"\\" -> \\"WA\\"/);
+  });
+
+  test('refuses when nothing would change', async () => {
+    const fetchMock = withDefault(mockFetch(okResponse({ item: { ...LOC, state: 'WA' } })));
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, state: 'WA' });
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    expect(result.content[0].text).toMatch(/Nothing to change/);
+  });
+
+  test('refuses a new name another location at the company already has', async () => {
+    const fetchMock = withDefault(mockFetch(
+      okResponse({ item: LOC }),
+      okResponse({ items: [LOC, { id: 503, name: 'Perth', isActive: true }] }),
+    ));
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, name: 'perth' });
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    expect(result.content[0].text).toMatch(/Location 503 .*Perth.* at company 619 already has that name/);
+  });
+
+  test('refuses a rename when the company has more locations than the check can read', async () => {
+    const many = Array.from({ length: 5001 }, (_, i) => ({ id: i + 1000, name: `Site ${i}`, isActive: true }));
+    const fetchMock = withDefault(mockFetch(okResponse({ item: LOC }), okResponse({ items: many, pageDetails: { nextPageUrl: null } })));
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, name: 'New name' });
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    expect(result.content[0].text).toMatch(/more than 5000 locations/);
+  });
+
+  test('refuses an unknown location', async () => {
+    const fetchMock = withDefault(mockFetch(okResponse({ item: null })));
+    const result = await handler().callTool('autotask_update_company_location', { id: 999, state: 'VIC' });
+    expect(result.isError).toBe(true);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    expect(result.content[0].text).toMatch(/Location 999 was not found/);
+  });
+
+  test('get_company_location reads one location and refuses an unknown ID', async () => {
+    withDefault(mockFetch(okResponse({ item: LOC })));
+    const ok = await handler().callTool('autotask_get_company_location', { id: 502 });
+    expect(ok.isError).toBeFalsy();
+    expect(JSON.stringify(parse(ok))).toMatch(/CAG - Malaga/);
+    jest.restoreAllMocks();
+    withDefault(mockFetch(okResponse({ item: null })));
+    const missing = await handler().callTool('autotask_get_company_location', { id: 999 });
+    expect(missing.isError).toBe(true);
+    expect(TOOL_DEFINITIONS.find(t => t.name === 'autotask_get_company_location')?.annotations?.readOnlyHint).toBe(true);
+  });
+
+  test('is an idempotent write in the companies category', () => {
+    const def = TOOL_DEFINITIONS.find(t => t.name === 'autotask_update_company_location');
+    expect(def?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });
+    expect((def?.inputSchema as any).properties.companyID).toBeUndefined();
+    expect(TOOL_CATEGORIES.companies.tools).toContain('autotask_update_company_location');
+  });
+});

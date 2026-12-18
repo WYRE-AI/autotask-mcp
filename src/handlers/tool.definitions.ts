@@ -2637,6 +2637,33 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     inputSchema: { type: 'object', properties: COMPANY_LOCATION_PROPERTIES, required: ['companyID', 'name'] },
   },
   {
+    name: 'autotask_get_company_location',
+    description: 'Read-only. One company location (site address) by its location ID, with its company ID.',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: { id: { type: 'number', description: 'Location ID (CompanyLocations id)' } }, required: ['id'] },
+  },
+  {
+    name: 'autotask_update_company_location',
+    description:
+      'Update a company location (site address) by its location ID: only the fields given are changed, and fields ' +
+      'given with their current value are left alone. A new name must not clash with another location at the same ' +
+      'company. Find location IDs with autotask_query_entity on CompanyLocations or autotask_check_company_location.',
+    annotations: { title: 'Update company location', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: (() => {
+        const { companyID: _c, ...rest } = COMPANY_LOCATION_PROPERTIES;
+        void _c;
+        return {
+          id: { type: 'number', description: 'Location ID (CompanyLocations id)' },
+          ...rest,
+          isActive: { type: 'boolean', description: 'false makes the location inactive' },
+        };
+      })(),
+      required: ['id'],
+    },
+  },
+  {
     name: 'autotask_check_product',
     description:
       'Read-only. Checks a product exactly as autotask_create_product would, without creating it: canCreate, ' +
@@ -4099,7 +4126,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   companies: {
     description: 'Search, create, and update companies; add company locations',
-    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location']
+    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location', 'autotask_update_company_location', 'autotask_get_company_location']
   },
   contacts: {
     description: 'Search and create contacts',
