@@ -2637,6 +2637,12 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     inputSchema: { type: 'object', properties: COMPANY_LOCATION_PROPERTIES, required: ['companyID', 'name'] },
   },
   {
+    name: 'autotask_get_company_location',
+    description: 'Read-only. One company location (site address) by its location ID, with its company ID.',
+    annotations: { readOnlyHint: true },
+    inputSchema: { type: 'object', properties: { id: { type: 'number', description: 'Location ID (CompanyLocations id)' } }, required: ['id'] },
+  },
+  {
     name: 'autotask_update_company_location',
     description:
       'Update a company location (site address) by its location ID: only the fields given are changed, and fields ' +
@@ -4120,7 +4126,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   companies: {
     description: 'Search, create, and update companies; add company locations',
-    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location', 'autotask_update_company_location']
+    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location', 'autotask_update_company_location', 'autotask_get_company_location']
   },
   contacts: {
     description: 'Search and create contacts',

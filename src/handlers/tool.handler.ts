@@ -3133,6 +3133,15 @@ export class AutotaskToolHandler {
         };
       }],
 
+      ['autotask_get_company_location', async (a) => {
+        const id = a.id;
+        if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) {
+          throw new Error(`id is required and must be a positive integer location ID (got ${JSON.stringify(id)}).`);
+        }
+        const loc = await s.getCompanyLocation(id);
+        if (!loc) throw new Error(`Location ${id} was not found.`);
+        return { result: loc, message: `Location ${id} "${loc.name}" (company ${loc.companyID})` };
+      }],
       ['autotask_update_company_location', async (a) => {
         let plan: Awaited<ReturnType<typeof planCompanyLocationUpdate>>;
         try {

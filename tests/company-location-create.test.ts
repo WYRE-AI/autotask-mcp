@@ -218,6 +218,18 @@ describe('autotask_update_company_location', () => {
     expect(result.content[0].text).toMatch(/Location 999 was not found/);
   });
 
+  test('get_company_location reads one location and refuses an unknown ID', async () => {
+    withDefault(mockFetch(okResponse({ item: LOC })));
+    const ok = await handler().callTool('autotask_get_company_location', { id: 502 });
+    expect(ok.isError).toBeFalsy();
+    expect(JSON.stringify(parse(ok))).toMatch(/CAG - Malaga/);
+    jest.restoreAllMocks();
+    withDefault(mockFetch(okResponse({ item: null })));
+    const missing = await handler().callTool('autotask_get_company_location', { id: 999 });
+    expect(missing.isError).toBe(true);
+    expect(TOOL_DEFINITIONS.find(t => t.name === 'autotask_get_company_location')?.annotations?.readOnlyHint).toBe(true);
+  });
+
   test('is an idempotent write in the companies category', () => {
     const def = TOOL_DEFINITIONS.find(t => t.name === 'autotask_update_company_location');
     expect(def?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false, idempotentHint: true });

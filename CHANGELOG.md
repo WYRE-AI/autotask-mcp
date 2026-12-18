@@ -10,7 +10,7 @@
 
 ### Added
 
-- **Update company locations.** `autotask_update_company_location` changes only the fields given on a location (by its ID) through `PATCH /Companies/{companyID}/Locations`. Fields already holding the given value are left out, and a call that would change nothing is refused. A new name must not clash with another location at the same company. The result lists each field's old and new value.
+- **Update company locations.** `autotask_update_company_location` changes only the fields given on a location (by its ID) through `PATCH /Companies/{companyID}/Locations`. Fields already holding the given value are left out, and a call that would change nothing is refused. A new name must not clash with another location at the same company. The result lists each field's old and new value. `autotask_get_company_location` (read-only) returns one location by ID.
 
 - **Company locations.** `autotask_create_company_location` creates a location (name, address, city, state, postcode, country, phones, primary flag) under a company through `POST /Companies/{id}/Locations`. It checks first: an existing location at that company with the same name (any case, active or not) means nothing is created and that location is returned. Without `countryID` the location takes the company's country. `autotask_check_company_location` is the read-only check (`canCreate`, problems, the existing location, the body it would send), for approval guards and previews.
 
