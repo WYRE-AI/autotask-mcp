@@ -22,6 +22,9 @@
 
 ### Added
 
+- **`autotask_revert_ticket_update`.** Restores ticket fields from a change receipt using PATCH only. Refuses on conflict and is unavailable in Autotask zone DE1.
+- **Change receipt opt-in.** `CHANGE_RECEIPTS` accepts `off` (default), `header`, and `on`. The `X-Conduit-Change-Receipts` header is trusted only on S2S-verified gateway requests.
+- **Change receipt metadata.** Ticket updates, checklist-item updates, and ticket-note creation can emit receipts at `result._meta["ai.wyre/receipt"]`.
 - **Default queue for new tickets (`AUTOTASK_DEFAULT_QUEUE_ID`).** In env mode, `autotask_create_ticket` puts a ticket in this queue when the call has no `queueID`. An explicit `queueID` (including `null`) always wins, `autotask_update_ticket` never applies it, and the success message says when the default was used. In env mode an unset or empty value means no default queue. A set value must be digits only and a positive safe integer: anything else is logged as a warning naming the setting and ignored. A Worker binding that arrives as a number is checked as the number that arrives (a positive safe integer, so a binding written as `1e3` is 1000), and any other type (an array such as `[12345]`, a boolean, an object) is ignored with the same warning, so tickets get no default queue but the server (Node) and the Worker's MCP handler still start and every other tool keeps working. Gateway mode ignores it with a warning and does not parse it (a binding of any type is only checked for presence, never converted to a string), because a queue ID belongs to one tenant. The `queueID` property accepts a number or `null` (`type: ["number", "null"]`), so schema-validating clients can send the `null` opt-out, and its description is static ("If omitted, the server's configured default queue is used, if any. Pass null to skip the server default queue; Autotask still applies its own rules, so a ticket category that requires a queue rejects the ticket."), so the tool list does not change with the environment.
 
 - **Per-connection opt-in to acting-user impersonation** ([WYREAI-791](https://linear.app/wyre-ai/issue/WYREAI-791)). In gateway mode, `X-Autotask-Impersonate-Acting-User: on` (also `true`/`1`) turns on acting-user impersonation for that request's connection, alongside the global `AUTOTASK_IMPERSONATE_ACTING_USER`. Conduit sets it from the Autotask connection's stored setting. Like `X-Conduit-Acting-User-Email`, it is honored only after `X-Gateway-S2S` verifies. Without it (and without the env flag) writes run as the API user. The permission-500 retry as the API user still applies.
@@ -71,6 +74,8 @@
   - `autotask_get_contract_recurring_lines` — one-call roll-up per contract: every active line joined to the catalog (service name, vendor, billing period) and normalized to a monthly total, for MRR reporting and licensing reconciliation. Period types that cannot be resolved from the `Services.periodType` picklist are reported in `unresolvedPeriodTypes` instead of guessed.
 
 ### Changed
+
+- **Tool response metadata.** `tools/call` responses now pass through `_meta`. With receipts enabled, ticket updates make one GET before the write and one GET after it.
 
 - **Migrated from `@modelcontextprotocol/sdk` v1 to the v2 SDK (`@modelcontextprotocol/server` + `@modelcontextprotocol/node` 2.0.0-beta.5) with dual-era serving.** All three entrypoints now consume one shared per-request server factory (`AutotaskMcpServer.requestFactory()`), so the tool/resource/prompt surface can never drift between protocol eras:
   - **stdio** is served via `serveStdio(factory)` — the opening handshake pins the connection to its era (classic 2025 `initialize` or modern 2026-07-28).

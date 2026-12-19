@@ -7,6 +7,7 @@
 // Zero new runtime deps — Node 18+ built-in `fetch` only.
 
 import { resolveAutotaskApiUrl, invalidateZoneUrlCache } from '../utils/config';
+import { isZoneDE1 } from '../utils/receipt';
 import { Logger } from '../utils/logger';
 import { abortError as makeAbortError, isAbortError, withTimeout } from '../utils/abort';
 import {
@@ -15,6 +16,19 @@ import {
   markImpersonationRejected,
   resolveResourceIdByEmail,
 } from './impersonation-resolver';
+
+export interface AutotaskRequestOptions {
+  refuseDE1?: boolean;
+}
+
+export class ZoneDE1RefusedError extends Error {
+  readonly code = 'undo_disabled_zone';
+
+  constructor() {
+    super('Ticket undo is disabled in Autotask zone DE1.');
+    this.name = 'ZoneDE1RefusedError';
+  }
+}
 
 export interface QueryFilter {
   op: string;
@@ -532,7 +546,7 @@ export class AutotaskHttpClient {
     return resourceId === undefined ? undefined : { resourceId, source: 'email' };
   }
 
-  private async baseUrl(signal?: AbortSignal): Promise<string> {
+  async getBaseUrl(signal?: AbortSignal): Promise<string> {
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
     const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger, fetch, { signal });
     // Normalize: strip trailing slashes and append /v1.0 root.
@@ -571,7 +585,8 @@ export class AutotaskHttpClient {
    * through `send()` and do not acquire a second slot — re-entering
    * `request()` here would deadlock when every slot is already taken.
    */
-  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false, signal?: AbortSignal): Promise<T> {
+  private async request<T>(method: string, path: string, body?: any, opts?: AutotaskRequestOptions & { signal?: AbortSignal }): Promise<T> {
+    const signal = opts?.signal;
     const cooldownKey = this.username.toLowerCase();
     if (signal?.aborted) throw abortError(method, path);
     // Fail before taking a slot when this tenant is already in an hourly
@@ -592,7 +607,7 @@ export class AutotaskHttpClient {
       ) {
         impersonation = undefined;
       }
-      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal });
+      return await this.send<T>(method, path, body, { ...opts, isZoneRetry: false, threadRetries: 0, impersonation, signal });
     } finally {
       release();
     }
@@ -602,12 +617,14 @@ export class AutotaskHttpClient {
     method: string,
     path: string,
     body: any,
-    opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
+    opts: AutotaskRequestOptions & { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
   ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
-    const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
+    const url = path.startsWith('http') ? path : `${await this.getBaseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
     // An abort during zone resolution must not start the request.
     if (opts.signal?.aborted) throw abortError(method, path);
+
+    if (opts.refuseDE1 && isZoneDE1(url)) throw new ZoneDE1RefusedError();
 
     this.logger.debug(`Autotask HTTP ${method} ${url}`);
 
@@ -813,7 +830,7 @@ export class AutotaskHttpClient {
       }
     }
 
-    const base = await this.baseUrl();
+    const base = await this.getBaseUrl();
     const absoluteUrl = `${base}${finalPath}`;
     if (new URL(absoluteUrl).host !== new URL(base).host) {
       throw new Error('Autotask rawRequest: refusing to send to non-zone host');
@@ -829,9 +846,9 @@ export class AutotaskHttpClient {
   /**
    * GET /{Entity}/{id} — returns the entity, or null on 404.
    */
-  async get<T>(entity: string, id: number): Promise<T | null> {
+  async get<T>(entity: string, id: number, opts?: AutotaskRequestOptions): Promise<T | null> {
     try {
-      const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`);
+      const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, opts);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
       return ((res as any)?.item ?? (res as any)) || null;
     } catch (err) {
@@ -932,16 +949,16 @@ export class AutotaskHttpClient {
     entity: string,
     id: number,
     body: Record<string, any>,
-    { putFallback = true }: { putFallback?: boolean } = {}
+    { putFallback = true, ...opts }: AutotaskRequestOptions & { putFallback?: boolean } = {}
   ): Promise<void> {
     try {
-      await this.request<void>('PATCH', `/${entity}`, { ...body, id });
+      await this.request<void>('PATCH', `/${entity}`, { ...body, id }, opts);
     } catch (err) {
       if (putFallback && (err as { status?: number })?.status === 404) {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id });
+        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id }, opts);
         return;
       }
       throw err;
@@ -963,8 +980,7 @@ export class AutotaskHttpClient {
       'GET',
       `/${entity}/entityInformation/fields`,
       undefined,
-      false,
-      opts?.signal
+      opts
     );
     return { fields: res?.fields || res?.items || [] };
   }

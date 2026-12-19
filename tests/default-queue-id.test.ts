@@ -180,7 +180,7 @@ describe('loadEnvironmentConfig', () => {
 describe('autotask_create_ticket with a default queue', () => {
   test('uses the default queue when queueID is omitted', async () => {
     const fetchMock = mockFetchOk({ itemId: 501 });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, {
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, {
       defaultQueueId: 12345,
     });
 
@@ -193,7 +193,7 @@ describe('autotask_create_ticket with a default queue', () => {
 
   test('an explicit queueID always wins', async () => {
     const fetchMock = mockFetchOk({ itemId: 502 });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, {
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, {
       defaultQueueId: 12345,
     });
 
@@ -206,7 +206,7 @@ describe('autotask_create_ticket with a default queue', () => {
 
   test('an explicit null queueID is passed through, not replaced', async () => {
     const fetchMock = mockFetchOk({ itemId: 503 });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, {
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, {
       defaultQueueId: 12345,
     });
 
@@ -230,7 +230,7 @@ describe('autotask_create_ticket with a default queue', () => {
 
   test('autotask_update_ticket never applies the default', async () => {
     const fetchMock = mockFetchOk({ itemId: 505 });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, {
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, {
       defaultQueueId: 12345,
     });
 
@@ -255,7 +255,7 @@ describe('tool description', () => {
   // The null opt-out must be valid against the schema clients see in
   // tools/list, not only when callTool is invoked directly.
   test('the published schema accepts queueID: null and keeps queueID optional', async () => {
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, {
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, {
       defaultQueueId: 12345,
     });
     const published = (await handler.listTools()).find(t => t.name === 'autotask_create_ticket')!;
@@ -301,5 +301,14 @@ describe('AutotaskMcpServer wiring', () => {
     expect(server.toolHandler.defaultQueueId).toBeUndefined();
     const perRequest = server.buildPerRequestHandlers({ ...config.autotask, impersonationResourceId: undefined });
     expect(perRequest.toolHandler.defaultQueueId).toBeUndefined();
+  });
+
+  test('env mode keeps the default on the handler built for a change-receipts header request', () => {
+    const server = new AutotaskMcpServer(config, logger, { ...envConfig('env'), changeReceipts: 'header' }) as any;
+    const fresh = jest.spyOn(server, 'createFreshServer').mockReturnValue({});
+    server.createRequestServer(undefined, true);
+    const handler = fresh.mock.calls[0]?.[0] as any;
+    expect(handler.changeReceipts).toBe(true);
+    expect(handler.defaultQueueId).toBe(12345);
   });
 });

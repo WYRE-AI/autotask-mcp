@@ -36,6 +36,7 @@ import {
   parseCredentialsFromHeaders,
   parseDefaultQueueId,
   parseImpersonationResourceId,
+  parseChangeReceiptsMode,
 } from './utils/config.js';
 import type { McpServerConfig } from './types/mcp.js';
 
@@ -51,13 +52,14 @@ export interface Env {
   LOG_LEVEL?: string;
   LOG_FORMAT?: string;
   LAZY_LOADING?: string;
+  CHANGE_RECEIPTS?: string;
 }
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key, X-API-Secret, X-Integration-Code, X-API-Url, X-Impersonation-Resource-Id',
+    'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key, X-API-Secret, X-Integration-Code, X-API-Url, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts',
   'Access-Control-Expose-Headers': 'Mcp-Session-Id',
 };
 
@@ -142,6 +144,7 @@ function getAppServer(env: Env): AutotaskMcpServer {
       format: (env.LOG_FORMAT as 'json' | 'simple') || 'json',
     },
     auth: { mode: env.AUTH_MODE === 'gateway' ? 'gateway' : 'env' },
+    changeReceipts: parseChangeReceiptsMode(env.CHANGE_RECEIPTS, logger),
     lazyLoading: env.LAZY_LOADING === 'true' || env.LAZY_LOADING === '1',
   });
 
@@ -204,7 +207,7 @@ export default {
               message:
                 'Gateway mode requires X-API-Key, X-API-Secret, and X-Integration-Code headers',
               required: ['X-API-Key', 'X-API-Secret', 'X-Integration-Code'],
-              optional: ['X-API-Url', 'X-Impersonation-Resource-Id'],
+              optional: ['X-API-Url', 'X-Impersonation-Resource-Id', 'X-Conduit-Change-Receipts'],
             },
             401
           );

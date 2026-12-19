@@ -1,9 +1,9 @@
 ---
 title: Tools Reference
-description: Complete reference for all 39 MCP tools available in the Autotask MCP Server.
+description: Reference for commonly used tools in the Autotask MCP Server.
 ---
 
-The Autotask MCP Server exposes 39 tools organized by entity type.
+The Autotask MCP Server provides 112 tools. This reference lists commonly used tools by entity type.
 
 ## Connection
 
@@ -34,6 +34,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | `autotask_search_tickets` | Search for tickets | `searchTerm`, `companyID`, `status`, `priority`, `queueID`, `assignedResourceID` |
 | `autotask_get_ticket_details` | Get one ticket: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs) and recent notes, then the full ticket record as JSON | `ticketID` (required), `fullDetails` (untruncated description/resolution and all UDFs) |
 | `autotask_create_ticket` | Create a new ticket | `title`, `companyID` (required), `priority`, `status`, `queueID`, `description` |
+| `autotask_revert_ticket_update` | Restore ticket fields from a change receipt after checking for conflicts. The check and write are not atomic, so a change between them can be overwritten. Assignment resource and role must be restored together. | `ticketId`, `restore`, `expect` (required), `receiptId` (optional) |
 
 ## Time Entries
 

@@ -79,9 +79,13 @@ export class AutotaskMcpServer {
 
     // Initialize handlers
     this.resourceHandler = new AutotaskResourceHandler(this.autotaskService, logger);
-    this.toolHandler = new AutotaskToolHandler(this.autotaskService, logger, this.lazyLoading, {
-      defaultQueueId: this.defaultQueueId,
-    });
+    this.toolHandler = new AutotaskToolHandler(
+      this.autotaskService,
+      logger,
+      this.lazyLoading,
+      envConfig?.changeReceipts === 'on',
+      { defaultQueueId: this.defaultQueueId }
+    );
   }
 
   /**
@@ -118,6 +122,7 @@ export class AutotaskMcpServer {
     const trustActingUserEmail = opts.trustActingUserEmail ?? false;
     return (ctx) => {
       let credentials: GatewayCredentials | undefined;
+      let changeReceipts = this.envConfig?.changeReceipts === 'on';
       if (isGatewayMode && ctx.requestInfo) {
         credentials = parseCredentialsFromHeaders(
           Object.fromEntries(ctx.requestInfo.headers) as Record<string, string | undefined>,
@@ -132,6 +137,9 @@ export class AutotaskMcpServer {
         const optedIn = isActingUserImpersonationEnabled() || credentials.impersonateActingUser === true;
         if (!trustActingUserEmail || !optedIn) delete credentials.actingUserEmail;
         delete credentials.impersonateActingUser;
+        if (this.envConfig?.changeReceipts === 'header') {
+          changeReceipts = trustActingUserEmail && credentials.changeReceiptsHeader === '1';
+        }
       } else if (ctx.requestInfo && allowEnvImpersonationHeader) {
         // Env mode over HTTP: the server is bound to one tenant's env
         // credentials, so a per-request X-Impersonation-Resource-Id can safely
@@ -144,7 +152,7 @@ export class AutotaskMcpServer {
           return this.createRequestServer(this.envCredentialsWithImpersonation(impersonationResourceId));
         }
       }
-      return this.createRequestServer(credentials);
+      return this.createRequestServer(credentials, changeReceipts);
     };
   }
 
@@ -219,7 +227,7 @@ export class AutotaskMcpServer {
    * Build per-request service + handlers from gateway credentials.
    * Returns fully isolated instances that won't be affected by concurrent requests.
    */
-  private buildPerRequestHandlers(credentials: GatewayCredentials): {
+  private buildPerRequestHandlers(credentials: GatewayCredentials, changeReceipts: boolean): {
     toolHandler: AutotaskToolHandler;
     resourceHandler: AutotaskResourceHandler;
   } {
@@ -245,8 +253,8 @@ export class AutotaskMcpServer {
     const service = new AutotaskService(requestConfig, this.logger);
     return {
       resourceHandler: new AutotaskResourceHandler(service, this.logger),
-      // undefined in gateway mode (see the constructor).
-      toolHandler: new AutotaskToolHandler(service, this.logger, this.lazyLoading, {
+      // defaultQueueId is undefined in gateway mode (see the constructor).
+      toolHandler: new AutotaskToolHandler(service, this.logger, this.lazyLoading, changeReceipts, {
         defaultQueueId: this.defaultQueueId,
       }),
     };
@@ -263,7 +271,10 @@ export class AutotaskMcpServer {
    * triple, an isolated per-request service + handlers are created; otherwise
    * the default (env-configured) handlers are used.
    */
-  public createRequestServer(credentials?: GatewayCredentials): Server {
+  public createRequestServer(
+    credentials?: GatewayCredentials,
+    changeReceipts = this.envConfig?.changeReceipts === 'on'
+  ): Server {
     if (
       credentials &&
       credentials.username &&
@@ -271,8 +282,15 @@ export class AutotaskMcpServer {
       credentials.integrationCode
     ) {
       const { toolHandler, resourceHandler } =
-        this.buildPerRequestHandlers(credentials);
+        this.buildPerRequestHandlers(credentials, changeReceipts);
       return this.createFreshServer(toolHandler, resourceHandler);
+    }
+    if (changeReceipts && this.envConfig?.changeReceipts !== 'on') {
+      return this.createFreshServer(
+        new AutotaskToolHandler(this.autotaskService, this.logger, this.lazyLoading, changeReceipts, {
+          defaultQueueId: this.defaultQueueId,
+        })
+      );
     }
     return this.createFreshServer();
   }
@@ -343,7 +361,8 @@ export class AutotaskMcpServer {
         return {
           content: result.content,
           isError: result.isError,
-          structuredContent: result.structuredContent
+          structuredContent: result.structuredContent,
+          ...(result._meta ? { _meta: result._meta } : {})
         };
       } catch (error) {
         this.logger.error(`Failed to call tool ${request.params.name}:`, error);
@@ -488,7 +507,7 @@ export class AutotaskMcpServer {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Accept, Authorization, Mcp-Session-Id, X-API-Key, X-API-Secret, X-Integration-Code, X-Impersonation-Resource-Id'
+        'Content-Type, Accept, Authorization, Mcp-Session-Id, X-API-Key, X-API-Secret, X-Integration-Code, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts'
       );
       res.setHeader('Access-Control-Max-Age', '86400');
 
