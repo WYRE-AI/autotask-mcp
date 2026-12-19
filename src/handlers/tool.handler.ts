@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
-import { AutotaskRateLimitError } from '../services/autotask-http.js';
+import { AutotaskRateLimitError, ZoneDE1RefusedError, type AutotaskRequestOptions } from '../services/autotask-http.js';
 import { PicklistCache, type FieldInfo, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
@@ -13,6 +13,40 @@ import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
 import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
 import { vendorStatus } from '../utils/vendor-error.js';
 import { buildTicketSearchParams } from './intent-router.js';
+import {
+  buildReceipt, isRestoreValue, isSecretField, isZoneDE1, MAX_UNDO_STRING_LENGTH,
+  RECEIPT_META_KEY, REVERTIBLE_TICKET_FIELDS, REVERT_TICKET_TOOL, safeErrorDetail, valuesEqual,
+  type ChangeReceipt, type RestoreValue,
+} from '../utils/receipt.js';
+
+interface DispatchResult {
+  result: any;
+  message: string;
+  /** Extra top-level fields for the JSON response (for example the created ticket). */
+  extra?: Record<string, unknown>;
+  receipt?: ChangeReceipt | undefined;
+}
+
+class RevertTicketError extends Error {
+  constructor(message: string, readonly details: Record<string, unknown>) {
+    super(message);
+  }
+}
+
+function validRestoreFields(value: unknown): value is Record<string, RestoreValue> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([field, entry]) =>
+      REVERTIBLE_TICKET_FIELDS.has(field) && isRestoreValue(entry) &&
+      (typeof entry !== 'string' || entry.length <= MAX_UNDO_STRING_LENGTH)
+    );
+}
+
+function ticketChangeWarnings(fields: string[]): string[] {
+  const warnings: string[] = [];
+  if (fields.includes('status')) warnings.push('status_change_may_notify');
+  if (fields.includes('assignedResourceID')) warnings.push('assignment_change_may_notify');
+  return warnings;
+}
 
 // Default concurrency for company/resource name enrichment. Autotask allows
 // only a handful of concurrent API threads per integration, so enrichment is
@@ -230,6 +264,7 @@ export interface McpToolResult {
    */
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
+  _meta?: Record<string, unknown>;
 }
 
 export class AutotaskToolHandler {
@@ -246,6 +281,7 @@ export class AutotaskToolHandler {
     autotaskService: AutotaskService,
     logger: Logger,
     lazyLoading = false,
+    private readonly changeReceipts = false,
     options: { defaultQueueId?: number | undefined } = {}
   ) {
     this.autotaskService = autotaskService;
@@ -1208,12 +1244,152 @@ export class AutotaskToolHandler {
     payload.assignedResourceRoleID = await this.autotaskService.resolveRoleForResource(payload.assignedResourceID, roleName);
   }
 
+  private async readTicketState(ticketId: number, opts?: AutotaskRequestOptions): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.autotaskService.getTicket(ticketId, true, opts);
+    } catch (err) {
+      if (err instanceof ZoneDE1RefusedError) throw err;
+      this.logger.warn(`Ticket state unavailable after a best-effort read: ${safeErrorDetail(err)}`);
+      return null;
+    }
+  }
+
+  private async makeReceipt(
+    build: () => ChangeReceipt | Promise<ChangeReceipt>
+  ): Promise<ChangeReceipt | undefined> {
+    if (!this.changeReceipts) return undefined;
+    try {
+      return await build();
+    } catch (err) {
+      this.logger.warn(`Could not build change receipt: ${safeErrorDetail(err)}`);
+      return undefined;
+    }
+  }
+
+  private async ticketUpdateReceipt(
+    ticketId: number,
+    payload: Record<string, unknown>,
+    before: Record<string, unknown> | null
+  ): Promise<ChangeReceipt> {
+    const after = await this.readTicketState(ticketId);
+    const sentFields = Object.keys(payload);
+    const changedFields = before && after
+      ? sentFields.filter(field => !valuesEqual(before[field], after[field], field))
+      : sentFields;
+    const fields = {
+      tool: 'autotask_update_ticket',
+      operation: 'update' as const,
+      entity: { type: 'Ticket', id: ticketId },
+      changedFields,
+      warnings: ticketChangeWarnings(changedFields),
+    };
+
+    if (isZoneDE1(await this.autotaskService.getBaseUrl())) return buildReceipt(fields, 'undo_disabled_zone');
+    if (!before) return buildReceipt(fields, 'before_state_unavailable');
+    if (!after) return buildReceipt(fields, 'after_state_unavailable');
+    if (!changedFields.length) return buildReceipt(fields, 'no_change');
+    if (changedFields.some(field => !valuesEqual(after[field], payload[field], field))) {
+      return buildReceipt(fields, 'concurrent_change');
+    }
+    if (changedFields.some(isSecretField)) return buildReceipt(fields, 'redacted_field');
+    if (changedFields.some(field => !REVERTIBLE_TICKET_FIELDS.has(field))) {
+      return buildReceipt(fields, 'field_not_revertible');
+    }
+
+    const undoFields = new Set(changedFields);
+    if (undoFields.has('assignedResourceID') || undoFields.has('assignedResourceRoleID')) {
+      undoFields.add('assignedResourceID');
+      undoFields.add('assignedResourceRoleID');
+    }
+    for (const field of undoFields) {
+      const expectedValue = Object.prototype.hasOwnProperty.call(payload, field) ? payload[field] : before[field];
+      if (!valuesEqual(after[field], expectedValue, field)) {
+        return buildReceipt(fields, 'concurrent_change');
+      }
+    }
+    return buildReceipt(fields, {
+      restore: Object.fromEntries([...undoFields].map(field => [field, before[field]])),
+      expect: Object.fromEntries([...undoFields].map(field => [field, after[field]])),
+    });
+  }
+
+  private async revertTicketUpdate(
+    ticketId: number,
+    restore: unknown,
+    expect: unknown
+  ): Promise<DispatchResult> {
+    if (typeof ticketId !== 'number' || !Number.isFinite(ticketId)) {
+      throw new RevertTicketError('A numeric ticketId is required.', { code: 'invalid_restore' });
+    }
+    if (!validRestoreFields(restore) || !validRestoreFields(expect)) {
+      throw new RevertTicketError('Invalid restore or expect fields.', { code: 'invalid_restore' });
+    }
+    const restoredFields = Object.keys(restore).sort();
+    if (!restoredFields.length || restoredFields.length !== Object.keys(expect).length ||
+        restoredFields.some(field => !Object.prototype.hasOwnProperty.call(expect, field))) {
+      throw new RevertTicketError('Restore and expect must contain the same non-empty set of fields.', {
+        code: 'invalid_restore',
+      });
+    }
+    if (restoredFields.includes('assignedResourceID') !== restoredFields.includes('assignedResourceRoleID')) {
+      throw new RevertTicketError('Both assignment fields must be restored together.', { code: 'invalid_restore' });
+    }
+    if (isZoneDE1(await this.autotaskService.getBaseUrl())) {
+      throw new ZoneDE1RefusedError();
+    }
+    const opts = { refuseDE1: true };
+    const current: Record<string, unknown> | null = await this.autotaskService.getTicket(ticketId, true, opts);
+    if (!current) {
+      throw new RevertTicketError(`Ticket ${ticketId} was not found.`, { code: 'not_found' });
+    }
+
+    if (restoredFields.every(field => valuesEqual(current[field], restore[field], field))) {
+      return { result: { noop: true, ticketId }, message: `Ticket ${ticketId} is already restored.` };
+    }
+    const conflicts = restoredFields.filter(field => !valuesEqual(current[field], expect[field], field));
+    if (conflicts.length) {
+      throw new RevertTicketError(
+        `Ticket ${ticketId} has conflicting fields: ${conflicts.join(', ')}. No update was made.`,
+        {
+          code: 'conflict',
+          ticketId,
+          fields: conflicts.map(field => ({ field, expected: expect[field], current: current[field] ?? null })),
+        }
+      );
+    }
+
+    await this.autotaskService.revertTicketFields(ticketId, restore, opts);
+    let verified: boolean | null = null;
+    const receipt = await this.makeReceipt(async () => {
+      const after = await this.readTicketState(ticketId, opts);
+      const fields = {
+        tool: REVERT_TICKET_TOOL,
+        operation: 'update' as const,
+        entity: { type: 'Ticket', id: ticketId },
+        changedFields: restoredFields,
+        warnings: ticketChangeWarnings(restoredFields.filter(field => !valuesEqual(current[field], restore[field], field))),
+      };
+      if (!after) return buildReceipt(fields, 'after_state_unavailable');
+      verified = restoredFields.every(field => valuesEqual(after[field], restore[field], field));
+      if (!verified) return buildReceipt(fields, 'concurrent_change');
+      return buildReceipt(fields, {
+        restore: Object.fromEntries(restoredFields.map(field => [field, current[field]])),
+        expect: restore,
+      });
+    });
+    return {
+      result: { noop: false, ticketId, restoredFields, verified },
+      message: `Successfully restored ticket ${ticketId}`,
+      receipt,
+    };
+  }
+
   /**
    * Dispatch table: maps tool names to handler functions
    */
-  private getDispatchTable(): Map<string, (args: any) => Promise<{ result: any; message: string; extra?: Record<string, unknown> }>> {
+  private getDispatchTable(): Map<string, (args: any) => Promise<DispatchResult>> {
     const s = this.autotaskService;
-    type H = (args: any) => Promise<{ result: any; message: string; extra?: Record<string, unknown> }>;
+    type H = (args: any) => Promise<DispatchResult>;
     return new Map<string, H>([
       // Connection
       ['autotask_test_connection', async () => {
@@ -1338,8 +1514,20 @@ export class AutotaskToolHandler {
         const { ticketId, ...rest } = a;
         const payload = buildTicketPayload(rest);
         await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
+        const before = this.changeReceipts ? await this.readTicketState(ticketId) : null;
         await s.updateTicket(ticketId, payload);
-        return { result: ticketId, message: `Successfully updated ticket ${ticketId}` };
+        const receipt = await this.makeReceipt(() => this.ticketUpdateReceipt(ticketId, payload, before));
+        return { result: ticketId, message: `Successfully updated ticket ${ticketId}`, receipt };
+      }],
+      [REVERT_TICKET_TOOL, async (a) => {
+        try {
+          return await this.revertTicketUpdate(a.ticketId, a.restore, a.expect);
+        } catch (err) {
+          if (err instanceof ZoneDE1RefusedError) {
+            throw new RevertTicketError(err.message, { code: err.code });
+          }
+          throw err;
+        }
       }],
       // Ticket Charges
       ['autotask_get_ticket_charge', async (a) => {
@@ -1649,13 +1837,15 @@ export class AutotaskToolHandler {
         if (a.publish === undefined || a.publish === null) {
           throw new Error('publish is required and security-sensitive (controls client visibility). Picklist values are tenant-specific — call autotask_get_field_info with entityType "TicketNotes" and fieldName "publish" to discover the correct ID.');
         }
-        const id = await s.createTicketNote(a.ticketId, {
-          title: a.title || 'Note',
-          description: a.description,
-          noteType: a.noteType,
-          publish: a.publish
-        });
-        return { result: id, message: `Created ticket note ${id} on ticket ID ${a.ticketId}` };
+        const payload = { title: a.title || 'Note', description: a.description, noteType: a.noteType, publish: a.publish };
+        const id = await s.createTicketNote(a.ticketId, payload);
+        const receipt = await this.makeReceipt(() => buildReceipt({
+          tool: 'autotask_create_ticket_note',
+          operation: 'create',
+          entity: { type: 'TicketNote', id, parentType: 'Ticket', parentId: a.ticketId },
+          changedFields: Object.keys(payload).filter(field => payload[field as keyof typeof payload] !== undefined),
+        }, 'notification_may_have_sent'));
+        return { result: id, message: `Created ticket note ${id} on ticket ID ${a.ticketId}`, receipt };
       }],
       // Ticket Checklist Items
       ['autotask_search_ticket_checklist_items', async (a) => {
@@ -1671,12 +1861,15 @@ export class AutotaskToolHandler {
         return { result: id, message: `Successfully created ticket checklist item with ID: ${id}` };
       }],
       ['autotask_update_ticket_checklist_item', async (a) => {
-        await s.updateTicketChecklistItem(a.ticketId, a.itemId, {
-          itemName: a.itemName,
-          isCompleted: a.isCompleted,
-          position: a.position
-        });
-        return { result: a.itemId, message: `Successfully updated ticket checklist item ${a.itemId}` };
+        const payload = { itemName: a.itemName, isCompleted: a.isCompleted, position: a.position };
+        await s.updateTicketChecklistItem(a.ticketId, a.itemId, payload);
+        const receipt = await this.makeReceipt(() => buildReceipt({
+          tool: 'autotask_update_ticket_checklist_item',
+          operation: 'update',
+          entity: { type: 'TicketChecklistItem', id: a.itemId, parentType: 'Ticket', parentId: a.ticketId },
+          changedFields: Object.keys(payload).filter(field => payload[field as keyof typeof payload] !== undefined),
+        }, 'no_expect_guard'));
+        return { result: a.itemId, message: `Successfully updated ticket checklist item ${a.itemId}`, receipt };
       }],
       ['autotask_delete_ticket_checklist_item', async (a) => {
         await s.deleteTicketChecklistItem(a.ticketId, a.itemId);
@@ -2093,13 +2286,15 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
-    this.logger.debug(`Calling tool: ${name}`, args);
+    const dispatchedTool = name === 'autotask_execute_tool' ? args.toolName : name;
+    if (dispatchedTool === REVERT_TICKET_TOOL) this.logger.debug(`Calling tool: ${name}`);
+    else this.logger.debug(`Calling tool: ${name}`, args);
 
     try {
       const handler = this.getDispatchTable().get(name);
       if (!handler) throw new Error(`Unknown tool: ${name}`);
 
-      const { result, message, extra } = await handler(args);
+      const { result, message, extra, receipt } = await handler(args);
 
       // Check for empty/not-found results and return explicit error to prevent hallucination
       const notFoundMsg = this.buildNotFoundMessage(name, args, result);
@@ -2126,7 +2321,7 @@ export class AutotaskToolHandler {
       } else if (Array.isArray(result)) {
         const enhanced = await this.enhanceItems(result);
         responseText = JSON.stringify({ message, data: enhanced });
-      } else if (result && typeof result === 'object' && !Array.isArray(result)) {
+      } else if (dispatchedTool !== REVERT_TICKET_TOOL && result && typeof result === 'object' && !Array.isArray(result)) {
         const enhanced = await this.enhanceItems([result]);
         const data = enhanced[0] || result;
         // MCP Apps: attach the normalized card payload the ui:// ticket card
@@ -2154,9 +2349,18 @@ export class AutotaskToolHandler {
       }
 
       this.logger.debug(`Successfully executed tool: ${name}`);
-      return { content: [{ type: 'text', text: responseText }] };
+      return {
+        content: [{ type: 'text', text: responseText }],
+        ...(this.changeReceipts && receipt ? { _meta: { [RECEIPT_META_KEY]: receipt } } : {}),
+      };
 
     } catch (error) {
+      if (error instanceof RevertTicketError) {
+        return {
+          ...errorToolResult({ error: error.message, tool: dispatchedTool, code: error.details.code }),
+          structuredContent: error.details,
+        };
+      }
       this.logger.error(`Tool execution failed for ${name}:`, error);
       // Surface rate-limit errors with a typed envelope so LLM clients can
       // distinguish them from generic failures and stop retrying. Issue #91.

@@ -7,7 +7,7 @@
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
+import { AutotaskHttpClient, QueryFilter, isAbortError, type AutotaskRequestOptions } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -505,14 +505,12 @@ export class AutotaskService {
   async getTicket(
     id: number,
     fullDetails: boolean = false,
-    opts?: { signal?: AbortSignal }
+    opts?: AutotaskRequestOptions & { signal?: AbortSignal }
   ): Promise<AutotaskTicket | null> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting ticket with ID: ${id}, fullDetails: ${fullDetails}`);
-      const ticket = opts?.signal
-        ? await http.get<AutotaskTicket>('Tickets', id, { signal: opts.signal })
-        : await http.get<AutotaskTicket>('Tickets', id);
+      const ticket = await http.get<AutotaskTicket>('Tickets', id, opts);
       if (!ticket) return null;
       return fullDetails ? ticket : this.optimizeTicketData(ticket);
     } catch (error) {
@@ -662,6 +660,15 @@ export class AutotaskService {
       this.logger.error(`Failed to update ticket ${id}:`, error);
       throw error;
     }
+  }
+
+  async getBaseUrl(): Promise<string> {
+    return (await this.ensureClient()).getBaseUrl();
+  }
+
+  async revertTicketFields(id: number, restore: Record<string, unknown>, opts?: AutotaskRequestOptions): Promise<void> {
+    const http = await this.ensureClient();
+    await http.update('Tickets', id, restore, { ...opts, putFallback: false });
   }
 
   // =====================================================

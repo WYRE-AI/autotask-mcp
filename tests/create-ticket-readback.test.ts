@@ -115,7 +115,7 @@ describe('autotask_create_ticket read-back', () => {
   // AUTOTASK_DEFAULT_QUEUE_ID chose the queue.
   test('names the queue and says it was the default queue when AUTOTASK_DEFAULT_QUEUE_ID chose it', async () => {
     mockAutotask({ ticket });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, { defaultQueueId: 8 });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, { defaultQueueId: 8 });
     const body = parse(await handler.callTool('autotask_create_ticket', { ...args }));
     expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in Service Desk (default queue), status New');
     expect(body.ticket).toMatchObject({ queueID: 8, queue: 'Service Desk' });
@@ -123,7 +123,7 @@ describe('autotask_create_ticket read-back', () => {
 
   test('says the default queue was used even when the read-back fails', async () => {
     mockAutotask({ getStatus: 500 });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, { defaultQueueId: 8 });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, { defaultQueueId: 8 });
     const body = parse(await handler.callTool('autotask_create_ticket', { ...args }));
     expect(body.data).toBe(12345);
     expect(body.message.startsWith('Created ticket with ID 12345 in the default queue (queueID 8); the ticket number could not be read back')).toBe(true);
@@ -131,7 +131,7 @@ describe('autotask_create_ticket read-back', () => {
 
   test('an explicit queueID is not called the default queue', async () => {
     mockAutotask({ ticket });
-    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, { defaultQueueId: 99 });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, { defaultQueueId: 99 });
     const body = parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
     expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in Service Desk, status New');
   });
