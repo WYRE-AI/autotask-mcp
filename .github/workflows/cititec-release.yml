@@ -75,6 +75,13 @@ jobs:
         run: |
           git fetch --tags --force
           tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          # semantic-release can tag locally and then fail to push the tag (a network timeout), and this
+          # step runs anyway (continue-on-error above). Build only a release whose tag is on GitHub, so an
+          # image never carries a version with no matching tag or GitHub release.
+          if [ -n "$tag" ] && ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag was created on this runner but is not on GitHub (the tag push failed). No image was built. Re-run this workflow."
+            exit 1
+          fi
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           if [ -n "$tag" ]; then echo "Released $tag"; else echo "No release on this commit - no image built"; fi
           # Only the newest release moves :latest, so re-running an older release run
