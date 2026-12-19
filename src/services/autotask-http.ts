@@ -844,9 +844,10 @@ export class AutotaskHttpClient {
   }
 
   /**
-   * GET /{Entity}/{id} — returns the entity, or null on 404.
+   * GET /{Entity}/{id} — returns the entity, or null on 404. `opts.signal`
+   * is optional; aborting it cancels the request (rejects with an AbortError).
    */
-  async get<T>(entity: string, id: number, opts?: AutotaskRequestOptions): Promise<T | null> {
+  async get<T>(entity: string, id: number, opts?: AutotaskRequestOptions & { signal?: AbortSignal }): Promise<T | null> {
     try {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, opts);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.

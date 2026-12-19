@@ -34,6 +34,7 @@ import { Logger } from './utils/logger.js';
 import {
   getServerVersion,
   parseCredentialsFromHeaders,
+  parseDefaultQueueId,
   parseImpersonationResourceId,
   parseChangeReceiptsMode,
 } from './utils/config.js';
@@ -45,6 +46,8 @@ export interface Env {
   AUTOTASK_INTEGRATION_CODE?: string;
   AUTOTASK_API_URL?: string;
   AUTOTASK_IMPERSONATION_RESOURCE_ID?: string;
+  // A Wrangler var written as a JSON number arrives as a number, not a string.
+  AUTOTASK_DEFAULT_QUEUE_ID?: string | number;
   AUTH_MODE?: string;
   LOG_LEVEL?: string;
   LOG_FORMAT?: string;
@@ -115,8 +118,25 @@ function getAppServer(env: Env): AutotaskMcpServer {
     autotask,
   };
 
+  // Env mode: a malformed value is logged and ignored (no default queue), like
+  // the Node entry point, so the MCP handler is still built and every other
+  // tool keeps working. Gateway mode never applies it (a queue ID belongs to
+  // one tenant), so it is not parsed there.
+  let defaultQueueId: number | undefined;
+  if (env.AUTH_MODE === 'gateway') {
+    // Check presence and type only, never coerce: a binding can be a number
+    // (no trim()) or a JSON object that String() cannot convert (it throws).
+    const raw: unknown = env.AUTOTASK_DEFAULT_QUEUE_ID;
+    const isSet = typeof raw === 'string' ? raw.trim() !== '' : raw !== undefined && raw !== null;
+    if (isSet) {
+      logger.warn('AUTOTASK_DEFAULT_QUEUE_ID is ignored in gateway mode (queue IDs are tenant-specific).');
+    }
+  } else {
+    defaultQueueId = parseDefaultQueueId(env.AUTOTASK_DEFAULT_QUEUE_ID, (message) => logger.warn(message));
+  }
+
   appServer = new AutotaskMcpServer(config, logger, {
-    autotask,
+    autotask: defaultQueueId !== undefined ? { ...autotask, defaultQueueId } : autotask,
     server: { name: 'autotask-mcp', version: getServerVersion() },
     transport: { type: 'http', port: 8080, host: '0.0.0.0' },
     logging: {
