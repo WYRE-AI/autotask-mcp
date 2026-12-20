@@ -57,6 +57,11 @@ Do not rebase our `main` or force-push it. The **Protect main** ruleset blocks f
 deleting `main` on purpose, so the fork's history cannot be lost. GitHub's **Sync fork** button
 only works while there are no conflicts; otherwise merge as above.
 
+The Cloudflare Worker entry point (`src/worker.ts`, `wrangler.json`, `tests/worker.test.ts` and
+the Worker cases in `tests/default-billing-code-id.test.ts`) is removed in this fork: Cititec does
+not deploy it, and unlike the Node HTTP entry point it has no service-to-service authentication.
+If a Wyre merge conflicts on those files or brings them back, keep the deletion.
+
 
 ## Weekly Wyre check (automatic)
 

@@ -257,53 +257,6 @@ describe('AutotaskMcpServer wiring', () => {
   });
 });
 
-describe('Cloudflare Worker', () => {
-  const MCP_HEADERS = { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' };
-  const listTools = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} };
-
-  // The Worker caches its app server per isolate, so each case loads a fresh
-  // copy of the module.
-  async function freshWorker(): Promise<any> {
-    let mod: any;
-    await jest.isolateModulesAsync(async () => {
-      mod = await import('../src/worker');
-    });
-    return mod.default;
-  }
-
-  test('gateway mode does not parse the value, so a malformed one cannot fail requests', async () => {
-    const worker = await freshWorker();
-    const res: Response = await worker.fetch(
-      new Request('http://worker.local/mcp', {
-        method: 'POST',
-        headers: {
-          ...MCP_HEADERS,
-          'X-API-Key': 'test-user',
-          'X-API-Secret': 'test-secret',
-          'X-Integration-Code': 'test-code',
-        },
-        body: JSON.stringify(listTools),
-      }),
-      { AUTH_MODE: 'gateway', AUTOTASK_DEFAULT_BILLING_CODE_ID: 'not-a-number' }
-    );
-    expect(res.status).toBe(200);
-  });
-
-  test('env mode refuses a malformed value', async () => {
-    const worker = await freshWorker();
-    await expect(
-      worker.fetch(
-        new Request('http://worker.local/mcp', {
-          method: 'POST',
-          headers: MCP_HEADERS,
-          body: JSON.stringify(listTools),
-        }),
-        { AUTOTASK_DEFAULT_BILLING_CODE_ID: 'not-a-number' }
-      )
-    ).rejects.toThrow(/Invalid AUTOTASK_DEFAULT_BILLING_CODE_ID/);
-  });
-});
-
 describe('autotask_list_billing_codes', () => {
   const codes = [
     { id: 4242, name: 'Remote Support', useType: 1, isActive: true, hourlyRate: 100 },
