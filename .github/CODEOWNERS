@@ -1,6 +1,5 @@
-# Default owner for all files — auto-assigned as reviewer on PRs
-* @asachs01 @wyre-ai/engineering
+# Default owner for all files - auto-assigned as reviewer on PRs
+* @AdrianCititec
 
-# Workflows require explicit review — prevents supply-chain attacks via
-# PR-supplied CI config
-/.github/workflows/ @asachs01
+# Workflows require explicit review
+/.github/workflows/ @AdrianCititec
