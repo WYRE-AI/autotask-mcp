@@ -62,6 +62,8 @@ function setup(ticket: Record<string, unknown>, ci: Record<string, unknown> | Er
     getResourceName: async () => null,
   });
   jest.spyOn((handler as any).picklistCache, 'getPicklistValues').mockResolvedValue([]);
+  jest.spyOn((handler as any).picklistCache, 'getPicklistValueSets').mockImplementation(async (...args: unknown[]) => (args[1] as string[]).map(() => []));
+  jest.spyOn((handler as any).picklistCache, 'lookupPicklistValueSets').mockImplementation(async (...args: unknown[]) => ({ sets: (args[1] as string[]).map(() => []) }));
   return { handler, service, getTicket, getCi };
 }
 
@@ -257,6 +259,10 @@ describe('WYREAI-527 note writing enabled (card with noteDefaults)', () => {
     const handler = new AutotaskToolHandler(service, logger);
     jest.spyOn((handler as any).picklistCache, 'getPicklistValues')
       .mockImplementation(async (...args: unknown[]) => PICKLISTS[`${args[0]}.${args[1]}`] ?? []);
+    jest.spyOn((handler as any).picklistCache, 'getPicklistValueSets')
+      .mockImplementation(async (...args: unknown[]) => (args[1] as string[]).map((field) => PICKLISTS[`${args[0]}.${field}`] ?? []));
+    jest.spyOn((handler as any).picklistCache, 'lookupPicklistValueSets')
+      .mockImplementation(async (...args: unknown[]) => ({ sets: (args[1] as string[]).map((field) => PICKLISTS[`${args[0]}.${field}`] ?? []) }));
     (handler as any).getMappingService = async () => ({
       getCompanyName: async () => 'Acme Corp',
       getResourceName: async () => null,

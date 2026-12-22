@@ -14,6 +14,7 @@ import { AutotaskService } from '../src/services/autotask.service';
 import { Logger } from '../src/utils/logger';
 import type { McpServerConfig } from '../src/types/mcp';
 import { _resetZoneUrlCache } from '../src/utils/config';
+import { _resetSharedPicklistStore } from '../src/services/picklist.cache';
 
 const logger = new Logger('error');
 
@@ -79,7 +80,10 @@ const ticket = {
   id: 12345, ticketNumber: 'T20260101.0001', title: 'Printer offline', queueID: 8, status: 1,
 };
 
-beforeEach(() => _resetZoneUrlCache());
+beforeEach(() => {
+  _resetZoneUrlCache();
+  _resetSharedPicklistStore();
+});
 afterEach(() => jest.restoreAllMocks());
 
 function parse(result: any): any {

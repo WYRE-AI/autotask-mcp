@@ -497,6 +497,18 @@ function assertSafeRelativePath(path: string): void {
 }
 
 /**
+ * The entity in a by-ID response, or null when there is none. Autotask answers
+ * most reads with `{ item: {...} }` (some legacy routes put the entity at top
+ * level), and an unknown ID with HTTP 200 and `{ item: null }`, not a 404.
+ */
+function unwrapItem<T>(res: unknown): T | null {
+  if (res !== null && typeof res === 'object' && 'item' in res) {
+    return (res as { item?: T | null }).item || null;
+  }
+  return (res as T | undefined) || null;
+}
+
+/**
  * Minimal HTTP client for the Autotask REST API.
  *
  * All public methods:
@@ -851,13 +863,66 @@ export class AutotaskHttpClient {
     try {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, opts);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       // The status, not the message: a 500 whose body mentions "HTTP 404" is
       // a vendor failure, not a missing record.
       if ((err as { status?: number })?.status === 404) return null;
       throw err;
     }
+  }
+
+  /**
+   * Stream pages from POST /{Entity}/query, invoking `onPage` with each page's
+   * slice (already capped so total delivered items never exceed `maxRecords`).
+   * Callers that only need a projection (e.g. ID-to-name maps) can drop raw
+   * page objects immediately instead of retaining every page in memory.
+   */
+  async queryPages<T>(
+    entity: string,
+    filter: QueryFilter[],
+    opts: QueryOptions = {},
+    onPage: (items: T[]) => void,
+    onProgress?: () => void
+  ): Promise<number> {
+    const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
+    const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
+    const body: Record<string, any> = {
+      filter,
+      MaxRecords: pageSize,
+    };
+    if (opts.includeFields && opts.includeFields.length > 0) {
+      body.IncludeFields = opts.includeFields;
+    }
+
+    let delivered = 0;
+    const emit = (pageItems: T[] | undefined) => {
+      if (!pageItems || pageItems.length === 0 || delivered >= totalCap) return;
+      const remaining = totalCap - delivered;
+      const slice = pageItems.length > remaining ? pageItems.slice(0, remaining) : pageItems;
+      delivered += slice.length;
+      onPage(slice);
+    };
+
+    let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
+    onProgress?.();
+    emit(resp?.items);
+
+    while (
+      resp?.pageDetails?.nextPageUrl &&
+      delivered < totalCap
+    ) {
+      // Autotask's thread-safe pagination returns nextPageUrl as
+      // `/{entity}/query/next?paging=...` and requires the SAME POST + filter
+      // body as the initial query; a GET returns HTTP 405 ("does not support
+      // http method 'GET'"), which silently truncates large result sets (e.g.
+      // the company name cache never loads past the first page).
+      resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
+      onProgress?.();
+      emit(resp?.items);
+    }
+
+    return delivered;
   }
 
   /**
@@ -882,34 +947,11 @@ export class AutotaskHttpClient {
     filter: QueryFilter[],
     opts: QueryOptions = {}
   ): Promise<T[]> {
-    const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
-    const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
-    const body: Record<string, any> = {
-      filter,
-      MaxRecords: pageSize,
-    };
-    if (opts.includeFields && opts.includeFields.length > 0) {
-      body.IncludeFields = opts.includeFields;
-    }
-
     const items: T[] = [];
-    let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
-    if (resp?.items) items.push(...resp.items);
-
-    while (
-      resp?.pageDetails?.nextPageUrl &&
-      items.length < totalCap
-    ) {
-      // Autotask's thread-safe pagination returns nextPageUrl as
-      // `/{entity}/query/next?paging=...` and requires the SAME POST + filter
-      // body as the initial query; a GET returns HTTP 405 ("does not support
-      // http method 'GET'"), which silently truncates large result sets (e.g.
-      // the company name cache never loads past the first page).
-      resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
-      if (resp?.items) items.push(...resp.items);
-    }
-
-    return items.slice(0, totalCap);
+    await this.queryPages<T>(entity, filter, opts, (page) => {
+      items.push(...page);
+    });
+    return items;
   }
 
   /**
@@ -1013,7 +1055,7 @@ export class AutotaskHttpClient {
         'GET',
         `/${parentEntity}/${parentId}/${childEntity}/${childId}`
       );
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) return null;

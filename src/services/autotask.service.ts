@@ -6,6 +6,7 @@
 // silently drops filters), so we now bypass it entirely. Zero new runtime
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolveAutotaskApiUrl } from '../utils/config';
 import { AutotaskHttpClient, QueryFilter, isAbortError, type AutotaskRequestOptions } from './autotask-http';
 import {
@@ -59,6 +60,14 @@ import {
 import { McpServerConfig } from '../types/mcp';
 import { Logger } from '../utils/logger';
 import { FieldInfo, PicklistValue } from './picklist.cache';
+
+let picklistHmacKey: Buffer | undefined;
+
+function picklistHmacKeyBytes(): Buffer {
+  // Workers forbid random values in global scope. Generate the key on first
+  // use and reuse it for the lifetime of this isolate or Node process.
+  return (picklistHmacKey ??= randomBytes(32));
+}
 
 /**
  * Default "match all" filter required by Autotask for unconstrained queries.
@@ -155,6 +164,25 @@ export class AutotaskService {
   getTenantKey(): string | null {
     const username = this.config.autotask.username;
     return username ? username.toLowerCase() : null;
+  }
+
+  /**
+   * Identifies one customer credential set for PicklistCache: username,
+   * integration code and API URL, proven by the secret. The key contains no
+   * raw credential. The random per-process HMAC key prevents recomputing the
+   * cache key or testing secret guesses outside the process. Impersonated
+   * resources get separate keys. Returns null when credentials are incomplete.
+   */
+  getPicklistStoreKey(): string | null {
+    const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
+    if (!username || !secret || !integrationCode) return null;
+    const credential = [username.toLowerCase(), integrationCode, apiUrl ?? '', secret]
+      .map((field) => `${field.length}:${field}`)
+      .join('');
+    const fingerprint = createHmac('sha256', picklistHmacKeyBytes())
+      .update(credential, 'utf16le')
+      .digest('hex');
+    return impersonationResourceId === undefined ? fingerprint : `${fingerprint}#as:${impersonationResourceId}`;
   }
 
   /**
@@ -334,9 +362,29 @@ export class AutotaskService {
    * The hard cap of 20_000 is a tenant-size safety net — anything beyond that
    * suggests the cache pre-warm is the wrong tool. Logs a warning if hit.
    */
-  async listAllCompanies(maxRecords: number = 20_000): Promise<AutotaskCompany[]> {
+  async listAllCompanies(
+    maxRecords: number = 20_000,
+    onProgress?: () => void
+  ): Promise<AutotaskCompany[]> {
     const http = await this.ensureClient();
-    const companies = await http.query<AutotaskCompany>('Companies', MATCH_ALL, { maxRecords });
+    const companies: AutotaskCompany[] = [];
+    // Request only id + companyName on the wire and project each page as it
+    // arrives so full company records (addresses, UDFs, etc.) are never
+    // retained across multi-page walks.
+    await http.queryPages<AutotaskCompany>(
+      'Companies',
+      MATCH_ALL,
+      { maxRecords, includeFields: ['id', 'companyName'] },
+      (page) => {
+        for (const c of page) {
+          const slim: AutotaskCompany = {};
+          if (c.id !== undefined) slim.id = c.id;
+          if (c.companyName !== undefined) slim.companyName = c.companyName;
+          companies.push(slim);
+        }
+      },
+      onProgress
+    );
     if (companies.length === maxRecords) {
       this.logger.warn(
         `listAllCompanies: hit maxRecords cap (${maxRecords}). Some companies may be missing from downstream consumers (cache pre-warm, etc.).`
