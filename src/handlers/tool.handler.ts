@@ -3,7 +3,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
-import { AutotaskRateLimitError } from '../services/autotask-http.js';
+import { AutotaskRateLimitError, CallerEditPermissionError, CallerIdentityLookupError } from '../services/autotask-http.js';
 import { PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
@@ -140,12 +140,17 @@ async function withResolutionLock<T>(key: string, fn: () => Promise<T>): Promise
 
 /**
  * True when a failed write is known not to have been applied: a typed
- * rate-limit error (thread-limit 429 or local cooldown, both rejected before
- * Autotask processed anything) or any 4xx answer. Network errors, timeouts
- * and 5xx answers leave the write state unknown.
+ * caller edit permission error, a failed acting-user identity lookup (the
+ * write was never sent), a rate-limit error (thread-limit 429 or local
+ * cooldown) or any 4xx answer. Network errors, timeouts and other
+ * 5xx answers leave the write state unknown.
  */
 function writeDefinitelyRejected(error: unknown): boolean {
-  if (error instanceof AutotaskRateLimitError) return true;
+  if (
+    error instanceof AutotaskRateLimitError ||
+    error instanceof CallerEditPermissionError ||
+    error instanceof CallerIdentityLookupError
+  ) return true;
   const status = (error as { status?: number })?.status;
   return typeof status === 'number' && status >= 400 && status < 500;
 }
@@ -1988,6 +1993,18 @@ export class AutotaskToolHandler {
       }
     }
 
+    try {
+      await s.assertCallerCanEditTicket(ticketId);
+    } catch (error) {
+      if (error instanceof CallerIdentityLookupError) {
+        const status = error.status !== undefined ? ` (HTTP ${error.status})` : '';
+        const retry = error.status === 429 ? ' Autotask is rate limiting requests; wait and try again.' : ' Try again later.';
+        throw new Error(`Could not look up the acting user's Autotask resource to check the edit on ticket ${ticketId}${status}. Nothing was created.${retry} Log time without appendToResolution if you do not need the Resolution updated.`, { cause: error });
+      }
+      if (!(error instanceof CallerEditPermissionError)) throw error;
+      throw new Error(`appendToResolution needs edit rights on ticket ${ticketId}. The acting user's Autotask identity could not be verified for the edit. Nothing was created. Log time without appendToResolution or ask an Autotask admin to verify your resource and permissions.`, { cause: error });
+    }
+
     const id = await s.createTimeEntry(entry);
     const created = `Successfully created time entry with ID: ${id}`;
 
@@ -2002,13 +2019,13 @@ export class AutotaskToolHandler {
     const appendCall = `call autotask_update_ticket with ticketId ${ticketId} and resolution set to the existing text + "\\r\\n\\r\\n" + the summaryNotes (omit the separator if it was empty)`;
     const howToAppend = `read the current Resolution with autotask_get_ticket_details (fullDetails: true) and ${appendCall}`;
     type PartialKind = 'not-applied' | 'over-limit' | 'unconfirmed';
-    const partial = (reason: string, kind: PartialKind = 'not-applied', lengths?: { before: number; expected: number }) => {
+    const partial = (reason: string, kind: PartialKind = 'not-applied', lengths?: { before: number; expected: number }, recovery = howToAppend) => {
       const warning =
         kind === 'unconfirmed'
           ? `${dontRecreate} The Resolution write to ticket ${ticketId} could not be confirmed: ${reason}. It may or may not have been saved, so do not re-send or replace it blindly. Wait briefly, then read the current Resolution with autotask_get_ticket_details (fullDetails: true) and compare it with the state before this call (resolutionLengthBefore characters) and the expected result (expectedResolutionLength characters, the earlier text + "\\r\\n\\r\\n" + the summaryNotes). If it matches the expected result, nothing is left to do. If it is still the earlier text, wait and read it again — the first write may still be in flight, and replacing the Resolution now can be overwritten if that write lands later (the process-local lock is released when this call returns and does not carry that uncertainty forward). Do not rewrite the Resolution from this result. If a later read still shows the earlier text and you need to finish the append, do so knowing a delayed first write could still overwrite a newer Resolution. If it matches neither (someone else edited it), reconcile it manually; finding the summary somewhere in the text does not prove this append landed.`
           : kind === 'over-limit'
             ? `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, shorten the text to add or edit the current Resolution so the combined value is at most ${RESOLUTION_MAX_LENGTH} characters, then call autotask_update_ticket with ticketId ${ticketId} and that resolution.`
-            : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${howToAppend}.`;
+            : `${dontRecreate} The Resolution of ticket ${ticketId} was NOT updated: ${reason}. To finish, ${recovery}.`;
       return {
         result: {
           timeEntryId: id,
@@ -2044,11 +2061,22 @@ export class AutotaskToolHandler {
       }
       try {
         // A PUT fallback with only { id, resolution } could replace the whole ticket.
-        await s.updateTicket(ticketId, { resolution: next }, { putFallback: false });
+        await s.updateTicket(ticketId, { resolution: next }, { putFallback: false, requireCallerIdentity: true });
       } catch (error) {
+        const permissionError = error instanceof CallerEditPermissionError ? error : undefined;
+        const lookupError = error instanceof CallerIdentityLookupError ? error : undefined;
+        // Status only, never the vendor response body.
+        const permissionStatus = permissionError?.status !== undefined ? ` (HTTP ${permissionError.status})` : '';
+        const reason = permissionError
+          ? permissionError.code === 'ticket_edit_denied'
+            ? `the caller lacks edit rights on the ticket${permissionStatus}`
+            : `the acting user's Autotask identity could not be verified for the edit${permissionStatus}`
+          : lookupError
+            ? `looking up the acting user's Autotask resource failed (${httpStatusOnly(lookupError)}), so the edit was not sent`
+            : `updating the ticket failed: ${describeFailure(error)}`;
         return {
           failure: writeDefinitelyRejected(error)
-            ? partial(`updating the ticket failed: ${describeFailure(error)}`)
+            ? partial(reason, 'not-applied', undefined, permissionError ? 'ask an Autotask admin or a user with ticket edit rights to append the notes' : lookupError ? `retry later${lookupError.status === 429 ? ' (Autotask is rate limiting requests)' : ''}, then ${howToAppend}` : howToAppend)
             : partial(`updating the ticket failed without a definite answer (${httpStatusOnly(error)})`, 'unconfirmed', { before: current.length, expected: next.length }),
         };
       }

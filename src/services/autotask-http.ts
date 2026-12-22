@@ -13,7 +13,7 @@ import {
   impersonationOperation,
   isImpersonationRejected,
   markImpersonationRejected,
-  resolveResourceIdByEmail,
+  resolveResourceLookupByEmail,
 } from './impersonation-resolver';
 
 export interface QueryFilter {
@@ -115,6 +115,52 @@ export function rawRequestPathShape(path: string): string {
  * across pages until the caller's `opts.maxRecords` total cap is reached.
  */
 export const AUTOTASK_MAX_PAGE_SIZE = 500;
+
+/**
+ * Raised when a write that must be attributed to the acting user cannot be,
+ * either because the acting user's Autotask identity could not be verified
+ * (code 'caller_identity_unverified') or because Autotask refused the
+ * impersonated ticket edit (code 'ticket_edit_denied').
+ *
+ * The identity checks behind it verify who the write is attributed to, not
+ * whether that person may edit the ticket; ticket-edit rights are decided by
+ * Autotask when the write is sent. status is the vendor HTTP status when
+ * Autotask answered with one (for example 403, or the structured
+ * "adequate permissions" 500); it is unset when the identity could not be
+ * verified before any vendor answer. ticketId is the ticket being edited,
+ * when known.
+ */
+export class CallerEditPermissionError extends Error {
+  constructor(
+    public readonly code: 'caller_identity_unverified' | 'ticket_edit_denied',
+    message: string,
+    public readonly status?: number,
+    public readonly ticketId?: number,
+  ) {
+    super(message);
+    this.name = 'CallerEditPermissionError';
+  }
+}
+
+/**
+ * Raised when a write that requires the acting user's identity could not
+ * look that identity up, because the Resources lookup itself failed (for
+ * example HTTP 429 or 500, or a network error). This is a vendor or
+ * transport failure, not an unverified identity: status carries the vendor
+ * HTTP status when the lookup got an answer, so callers can surface it and
+ * honour a rate-limit response. The write was never sent.
+ */
+export class CallerIdentityLookupError extends Error {
+  readonly status?: number;
+
+  constructor(status?: number) {
+    super(
+      "Looking up the acting user's Autotask resource failed" + (status !== undefined ? " (HTTP " + status + ")" : "") + ". The write was not sent.",
+    );
+    this.name = 'CallerIdentityLookupError';
+    if (status !== undefined) this.status = status;
+  }
+}
 
 /**
  * Thrown when Autotask returns 429 (per-integration API threshold exceeded).
@@ -519,17 +565,85 @@ export class AutotaskHttpClient {
    * notes, time entries and other writes, not changing what reads return.
    */
   private async impersonationFor(method: string, path: string): Promise<Impersonation | undefined> {
+    return (await this.impersonationLookup(method, path)).impersonation;
+  }
+
+  /**
+   * impersonationFor, plus whether the acting-user lookup itself failed (and
+   * the vendor HTTP status of that failure). Ordinary writes ignore the
+   * failure and act as the API user; writes that require the caller's
+   * identity report it instead.
+   */
+  private async impersonationLookup(
+    method: string,
+    path: string,
+  ): Promise<{ impersonation?: Impersonation; lookupFailed?: boolean; lookupStatus?: number }> {
     if (this.impersonationResourceId !== undefined) {
-      return { resourceId: this.impersonationResourceId, source: 'explicit' };
+      return { impersonation: { resourceId: this.impersonationResourceId, source: 'explicit' } };
     }
-    if (!this.actingUserEmail) return undefined;
+    if (!this.actingUserEmail) return {};
     const verb = method.toUpperCase();
-    if (verb === 'GET' || verb === 'HEAD' || isAutotaskQueryRead(verb, path)) return undefined;
+    if (verb === 'GET' || verb === 'HEAD' || isAutotaskQueryRead(verb, path)) return {};
     if (isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(verb, path))) {
-      return undefined;
+      return {};
     }
-    const resourceId = await resolveResourceIdByEmail(this, this.username, this.actingUserEmail, this.logger);
-    return resourceId === undefined ? undefined : { resourceId, source: 'email' };
+    const lookup = await resolveResourceLookupByEmail(this, this.username, this.actingUserEmail, this.logger);
+    if (lookup.outcome === 'error') {
+      return { lookupFailed: true, ...(lookup.status !== undefined && { lookupStatus: lookup.status }) };
+    }
+    return lookup.resourceId === undefined
+      ? {}
+      : { impersonation: { resourceId: lookup.resourceId, source: 'email' } };
+  }
+
+  /**
+   * Decide, without sending anything, who a write is attributed to:
+   * 'explicit' when an explicit impersonation resource ID is configured (it
+   * takes precedence over the acting-user email), 'acting-user' when the
+   * acting-user email resolved to exactly one active resource, or 'api-user'
+   * when no acting-user email is set.
+   *
+   * This verifies the acting user's identity, not ticket-edit permission.
+   * Throws CallerEditPermissionError ('caller_identity_unverified') when an
+   * acting-user email is set but did not resolve to one active resource, or
+   * a previous impersonation rejection applies to this operation.
+   */
+  private callerIdentityForWrite(
+    method: string,
+    path: string,
+    impersonation: Impersonation | undefined,
+    ticketId?: number,
+  ): { mode: 'explicit' | 'acting-user' | 'api-user'; resourceId?: number } {
+    if (impersonation?.source === 'explicit') {
+      return { mode: 'explicit', resourceId: impersonation.resourceId };
+    }
+    if (!this.actingUserEmail) return { mode: 'api-user' };
+    if (!impersonation || isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path))) {
+      throw new CallerEditPermissionError('caller_identity_unverified', 'The acting Autotask resource could not be verified for this write.', undefined, ticketId);
+    }
+    return { mode: 'acting-user', resourceId: impersonation.resourceId };
+  }
+
+  /**
+   * Preflight who a write to method path would be attributed to, without
+   * sending the write. See callerIdentityForWrite for the modes, the
+   * explicit-ID precedence and API-user mode. This verifies identity, not
+   * ticket-edit permission.
+   *
+   * Throws CallerEditPermissionError ('caller_identity_unverified') when the
+   * acting-user email does not resolve to exactly one active resource, and
+   * CallerIdentityLookupError (carrying the vendor HTTP status, when there
+   * was one) when the Resources lookup itself fails.
+   */
+  async assertCallerIdentityForWrite(
+    method: string,
+    path: string,
+  ): Promise<{ mode: 'explicit' | 'acting-user' | 'api-user'; resourceId?: number }> {
+    const lookup = await this.impersonationLookup(method, path);
+    if (lookup.lookupFailed && this.actingUserEmail && this.impersonationResourceId === undefined) {
+      throw new CallerIdentityLookupError(lookup.lookupStatus);
+    }
+    return this.callerIdentityForWrite(method, path, lookup.impersonation);
   }
 
   private async baseUrl(signal?: AbortSignal): Promise<string> {
@@ -571,7 +685,14 @@ export class AutotaskHttpClient {
    * through `send()` and do not acquire a second slot — re-entering
    * `request()` here would deadlock when every slot is already taken.
    */
-  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false, signal?: AbortSignal): Promise<T> {
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: any,
+    isZoneRetry = false,
+    signal?: AbortSignal,
+    requireCallerIdentity = false,
+  ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
     if (signal?.aborted) throw abortError(method, path);
     // Fail before taking a slot when this tenant is already in an hourly
@@ -579,20 +700,33 @@ export class AutotaskHttpClient {
     assertNotCoolingDown(cooldownKey);
     // Resolved before taking a slot: an email lookup is itself a request and
     // must not wait behind the slot this call would be holding.
-    let impersonation = await this.impersonationFor(method, path);
+    let impersonation: Impersonation | undefined;
+    const ticketId = requireCallerIdentity && /^\/Tickets(?:\/|$)/i.test(path) ? body?.id : undefined;
+    if (requireCallerIdentity) {
+      const lookup = await this.impersonationLookup(method, path);
+      if (lookup.lookupFailed && this.actingUserEmail && this.impersonationResourceId === undefined) {
+        throw new CallerIdentityLookupError(lookup.lookupStatus);
+      }
+      impersonation = lookup.impersonation;
+      this.callerIdentityForWrite(method, path, impersonation, ticketId);
+    } else {
+      impersonation = await this.impersonationFor(method, path);
+    }
     const release = await acquireTenantSlot(cooldownKey, signal, () => abortError(method, path));
     try {
       // A sibling call may have armed the cooldown while we waited.
       assertNotCoolingDown(cooldownKey);
       // A sibling write may have rejected email-derived impersonation while
       // this call waited for a slot. Explicit IDs remain strict.
-      if (
+      if (requireCallerIdentity) {
+        this.callerIdentityForWrite(method, path, impersonation, ticketId);
+      } else if (
         impersonation?.source === 'email' && this.actingUserEmail &&
         isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(method, path))
       ) {
         impersonation = undefined;
       }
-      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal });
+      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal, requireCallerIdentity, ticketId });
     } finally {
       release();
     }
@@ -602,7 +736,14 @@ export class AutotaskHttpClient {
     method: string,
     path: string,
     body: any,
-    opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
+    opts: {
+      isZoneRetry: boolean;
+      threadRetries: number;
+      impersonation?: Impersonation | undefined;
+      signal?: AbortSignal | undefined;
+      requireCallerIdentity?: boolean;
+      ticketId?: number | undefined;
+    },
   ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
     const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
@@ -640,6 +781,26 @@ export class AutotaskHttpClient {
     if (opts.signal?.aborted) throw abortError(method, path);
 
     if (!response.ok) {
+      if (opts.requireCallerIdentity && opts.impersonation?.source === 'email') {
+        const verdict = classifyImpersonationRejection(response.status, text);
+        // A 4xx (or the structured "adequate permissions" 500) is a refusal:
+        // nothing was written. A structured 500 that only mentions
+        // impersonation may still have been applied, so it is reported as an
+        // ordinary 500 (write state unknown), never as "not updated".
+        if (verdict === 'retry') {
+          throw new CallerEditPermissionError(
+            'ticket_edit_denied', errorDetail(text), response.status, opts.ticketId,
+          );
+        }
+        if (verdict === 'suppress') {
+          const err = new Error(
+            `Autotask ${method} ${path} failed: HTTP ${response.status}: ${errorDetail(text)} ` +
+              '(the answer mentions impersonation; Autotask does not guarantee a 500 was not applied)'
+          );
+          (err as Error & { status?: number }).status = response.status;
+          throw err;
+        }
+      }
       // A 401 against a relative (zone-resolved) path — as opposed to an
       // absolute pageDetails.nextPageUrl, which is already baked to a host
       // we can't safely rewrite — most often means our cached zone URL is
@@ -945,16 +1106,16 @@ export class AutotaskHttpClient {
     entity: string,
     id: number,
     body: Record<string, any>,
-    { putFallback = true }: { putFallback?: boolean } = {}
+    { putFallback = true, requireCallerIdentity = false }: { putFallback?: boolean; requireCallerIdentity?: boolean } = {}
   ): Promise<void> {
     try {
-      await this.request<void>('PATCH', `/${entity}`, { ...body, id });
+      await this.request<void>('PATCH', `/${entity}`, { ...body, id }, false, undefined, requireCallerIdentity);
     } catch (err) {
-      if (putFallback && (err as { status?: number })?.status === 404) {
+      if (putFallback && !(err instanceof CallerEditPermissionError) && (err as { status?: number })?.status === 404) {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id });
+        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id }, false, undefined, requireCallerIdentity);
         return;
       }
       throw err;
