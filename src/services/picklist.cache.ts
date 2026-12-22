@@ -142,11 +142,14 @@ interface CachedFields {
  */
 const sharedFields = new Map<string, CachedFields>();
 const sharedLoading = new Map<string, InFlight>();
+/** Authorization denials (401/403) seen per shared key; see PicklistCache.denialCounts. */
+const sharedDenialCounts = new Map<string, number>();
 
 /** Reset the shared picklist store. Intended for tests only. */
 export function _resetSharedPicklistStore(): void {
   sharedFields.clear();
   sharedLoading.clear();
+  sharedDenialCounts.clear();
 }
 
 export class PicklistCache {
@@ -159,6 +162,13 @@ export class PicklistCache {
    * request) doesn't repeat a failing call for every lookup it makes.
    */
   private coldFailures = new Map<string, { failure: FieldsUnavailable; retryAfter: number }>();
+  /**
+   * Authorization denials (401/403) recorded per key, so a load that started
+   * before a denial cannot serve the snapshot it captured earlier. Shared
+   * across instances for the same credential set (gateway mode builds one per
+   * request).
+   */
+  private denialCounts: Map<string, number>;
   private keyPrefix: string;
   private maxEntries: number;
   private logger: Logger;
@@ -180,11 +190,13 @@ export class PicklistCache {
       this.loading = sharedLoading;
       this.keyPrefix = `${storeKey}\u0000`;
       this.maxEntries = SHARED_MAX_ENTRIES;
+      this.denialCounts = sharedDenialCounts;
     } else {
       this.cache = new Map();
       this.loading = new Map();
       this.keyPrefix = '';
       this.maxEntries = Infinity;
+      this.denialCounts = new Map<string, number>();
     }
   }
 
@@ -243,7 +255,16 @@ export class PicklistCache {
       if (cold && now < cold.retryAfter) return { fields: [], unavailable: cold.failure };
       const result = await this.refresh(key, entityType, undefined, now, signal);
       if (result.unavailable && result.fields.length === 0) {
-        this.coldFailures.set(key, { failure: result.unavailable, retryAfter: retryDeadline(result.unavailable) });
+        // A concurrent cold load (for example a signalled own load, which is
+        // not in `loading`) may already have recorded a later deadline, such as
+        // a 429 Retry-After. Never shorten it.
+        const deadline = retryDeadline(result.unavailable);
+        const recorded = this.coldFailures.get(key);
+        if (recorded && recorded.retryAfter > deadline) {
+          this.coldFailures.set(key, recorded);
+        } else {
+          this.coldFailures.set(key, { failure: result.unavailable, retryAfter: deadline });
+        }
       } else {
         this.coldFailures.delete(key);
       }
@@ -296,12 +317,17 @@ export class PicklistCache {
    * failure is settled by settleFailure. Rejects only on abort.
    */
   private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
+    const denialsAtStart = this.denialCount(key);
     const loaded = await this.loadFields(entityType, signal);
     if (!loaded.unavailable) {
       this.store(key, loaded.fields);
       return { fields: loaded.fields };
     }
-    return this.settleFailure(key, loaded.unavailable, stale, true);
+    return this.settleFailure(key, loaded.unavailable, stale, true, denialsAtStart);
+  }
+
+  private denialCount(key: string): number {
+    return this.denialCounts.get(key) ?? 0;
   }
 
   /**
@@ -315,11 +341,23 @@ export class PicklistCache {
    * good copy. If the entry already has a later retry deadline, keep it and
    * report the failure associated with that deadline.
    */
-  private settleFailure(key: string, failure: FieldsUnavailable, stale: FieldInfo[] | undefined, mayWrite: boolean): FieldsLookup {
+  private settleFailure(
+    key: string,
+    failure: FieldsUnavailable,
+    stale: FieldInfo[] | undefined,
+    mayWrite: boolean,
+    denialsAtStart?: number
+  ): FieldsLookup {
     const entry = this.cache.get(key);
     if (entry && Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return { fields: entry.fields, unavailable: failure };
     if (failure.status === 401 || failure.status === 403) {
+      this.denialCounts.set(key, this.denialCount(key) + 1);
       if (mayWrite) this.cache.delete(key);
+      return { fields: [], unavailable: failure };
+    }
+    if (denialsAtStart !== undefined && this.denialCount(key) !== denialsAtStart) {
+      // A denial landed after this load started: the snapshot it captured (and
+      // any fallback from before) predates the denial, so don't serve it.
       return { fields: [], unavailable: failure };
     }
     if (entry && mayWrite) {
@@ -336,6 +374,7 @@ export class PicklistCache {
   /** Start a load for `key`, replacing any in-flight one. Never rejects. */
   private startLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, now: number): Promise<FieldsLookup> {
     const inFlight: InFlight = { startedAt: now, stale, promise: Promise.resolve({ fields: [] }) };
+    const denialsAtStart = this.denialCount(key);
     inFlight.promise = this.loadFields(entityType)
       .then((loaded): FieldsLookup => {
         // A load replaced as dead may still settle; it must not touch the
@@ -345,7 +384,7 @@ export class PicklistCache {
           if (current) this.store(key, loaded.fields);
           return { fields: loaded.fields };
         }
-        return this.settleFailure(key, loaded.unavailable, stale, current);
+        return this.settleFailure(key, loaded.unavailable, stale, current, denialsAtStart);
       })
       .finally(() => {
         // A newer load may have replaced this one if it was taken for dead.
@@ -426,8 +465,21 @@ export class PicklistCache {
    * Results are in the order of fieldNames.
    */
   async getPicklistValueSets(entityType: string, fieldNames: string[]): Promise<PicklistValue[][]> {
-    const { fields } = await this.lookupFields(entityType);
-    return fieldNames.map(name => activePicklistValues(fields, name));
+    return (await this.lookupPicklistValueSets(entityType, fieldNames)).sets;
+  }
+
+  /**
+   * Like getPicklistValueSets, but also reports whether the latest load
+   * failed. The sets may then be a stale copy, fine for display labels but
+   * not for choosing values to write back.
+   */
+  async lookupPicklistValueSets(
+    entityType: string,
+    fieldNames: string[]
+  ): Promise<{ sets: PicklistValue[][]; unavailable?: FieldsUnavailable }> {
+    const { fields, unavailable } = await this.lookupFields(entityType);
+    const sets = fieldNames.map(name => activePicklistValues(fields, name));
+    return unavailable ? { sets, unavailable } : { sets };
   }
 
   /**

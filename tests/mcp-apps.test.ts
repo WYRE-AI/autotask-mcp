@@ -117,6 +117,9 @@ describe('MCP Apps ticket card', () => {
       getPicklistValueSets: jest.fn(async (entity: string, fields: string[]) =>
         fields.map((field) => table[`${entity}.${field}`] ?? []),
       ),
+      lookupPicklistValueSets: jest.fn(async (entity: string, fields: string[]) => ({
+        sets: fields.map((field) => table[`${entity}.${field}`] ?? []),
+      })),
     };
     const service = {
       searchTicketNotes: jest.fn(async () => [
@@ -179,6 +182,9 @@ describe('MCP Apps ticket card', () => {
         getPicklistValueSets: jest.fn(async (entity: string, fields: string[]) =>
           Promise.all(fields.map((field) => valuesFor(entity, field))),
         ),
+        lookupPicklistValueSets: jest.fn(async (entity: string, fields: string[]) => ({
+          sets: await Promise.all(fields.map((field) => valuesFor(entity, field))),
+        })),
       };
       const card = await buildTicketCard(
         enhancedTicket,
@@ -202,6 +208,9 @@ describe('MCP Apps ticket card', () => {
     it('survives picklist and note failures (card is best-effort)', async () => {
       const failing = {
         getPicklistValues: jest.fn(async () => {
+          throw new Error('Autotask 500');
+        }),
+        lookupPicklistValueSets: jest.fn(async () => {
           throw new Error('Autotask 500');
         }),
         getPicklistValueSets: jest.fn(async () => {

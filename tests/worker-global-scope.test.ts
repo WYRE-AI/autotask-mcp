@@ -94,6 +94,14 @@ describe('Cloudflare Worker global scope', () => {
       }), env);
     }
 
+    // Start in gateway mode so the memoized MCP factory is built for gateway
+    // requests, and send the gateway credential headers from the first request.
+    const gatewayEnv: Env = { AUTH_MODE: 'gateway' };
+    const gatewayHeaders = {
+      'X-API-Key': creds.username,
+      'X-API-Secret': creds.secret,
+      'X-Integration-Code': creds.integrationCode,
+    };
     const initialize = await mcp({
       jsonrpc: '2.0',
       id: 1,
@@ -103,19 +111,22 @@ describe('Cloudflare Worker global scope', () => {
         capabilities: {},
         clientInfo: { name: 'jest', version: '0' },
       },
-    });
+    }, gatewayEnv, gatewayHeaders);
     expect(initialize.status).toBe(200);
 
     const tools = await mcp(
       { jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} },
-      { AUTH_MODE: 'gateway' },
-      {
-        'X-API-Key': creds.username,
-        'X-API-Secret': creds.secret,
-        'X-Integration-Code': creds.integrationCode,
-      }
+      gatewayEnv,
+      gatewayHeaders
     );
     expect(tools.status).toBe(200);
+
+    // Gateway mode refuses /mcp without credential headers.
+    const noCreds = await mcp(
+      { jsonrpc: '2.0', id: 6, method: 'tools/list', params: {} },
+      gatewayEnv
+    );
+    expect(noCreds.status).toBe(401);
 
     const service = new AutotaskService(
       { name: 'autotask-mcp', version: '0', autotask: creds },

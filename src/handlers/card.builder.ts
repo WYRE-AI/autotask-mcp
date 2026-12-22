@@ -206,7 +206,11 @@ async function resolveNoteDefaults(
   try {
     // One field-info snapshot for both values: two separate lookups can
     // straddle a refresh and pair a new note type with an old publish option.
-    const [noteTypes = [], publishValues = []] = await picklists.getPicklistValueSets('TicketNotes', ['noteType', 'publish']);
+    const { sets, unavailable } = await picklists.lookupPicklistValueSets('TicketNotes', ['noteType', 'publish']);
+    // A failed refresh can leave a stale publish option that is no longer
+    // valid, so don't enable Add note from it; the card stays read-only.
+    if (unavailable) return undefined;
+    const [noteTypes = [], publishValues = []] = sets;
 
     const noteType =
       noteTypes.find((v) => /task note|general|note/i.test(v.label)) ?? noteTypes[0];
