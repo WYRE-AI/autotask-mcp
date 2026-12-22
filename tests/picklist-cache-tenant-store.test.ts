@@ -3,7 +3,7 @@
 // across different credentials, API URLs or impersonated resources.
 
 import { createHash } from 'node:crypto';
-import { PicklistCache, _resetSharedPicklistStore, FieldInfo } from '../src/services/picklist.cache';
+import { PicklistCache, _resetSharedPicklistStore, _sharedDenialRecordCount, FieldInfo } from '../src/services/picklist.cache';
 import { AutotaskRateLimitError } from '../src/services/autotask-http';
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
 import { AutotaskService } from '../src/services/autotask.service';
@@ -420,6 +420,37 @@ describe('PicklistCache shared store', () => {
         expect(labelOf(await new PicklistCache(logger, next, 'k').getFields('Tickets'))).toBe('New');
         expect(next).toHaveBeenCalledTimes(1);
       }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('releases denial records once the loads for a key have settled', async () => {
+    const denied = jest.fn().mockRejectedValue(Object.assign(new Error('HTTP 401'), { status: 401 }));
+    for (let i = 0; i < 1001; i++) {
+      await new PicklistCache(logger, denied, 'rejected' + i).lookupFields('Tickets');
+    }
+    expect(_sharedDenialRecordCount()).toBe(0);
+  });
+
+  it('keeps the denial visible to an overlapping load until that load settles', async () => {
+    let rejectOwn!: (e: Error) => void;
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      await new PicklistCache(logger, jest.fn().mockResolvedValue(fields('Old')), 'k').getFields('Tickets');
+      now.mockReturnValue(1_000 + TTL_MS + 1);
+      const own = new PicklistCache(
+        logger,
+        jest.fn().mockReturnValue(new Promise<FieldInfo[]>((_, r) => (rejectOwn = r))),
+        'k'
+      ).lookupFields('Tickets', { signal: new AbortController().signal });
+      const denied = jest.fn().mockRejectedValue(Object.assign(new Error('HTTP 403'), { status: 403 }));
+      expect(await new PicklistCache(logger, denied, 'k').lookupFields('Tickets')).toEqual({ fields: [], unavailable: { status: 403 } });
+      expect(_sharedDenialRecordCount()).toBe(1); // the own load is still running
+      rejectOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
+      // The own load started before the denial, so it must not serve the pre-denial copy.
+      expect((await own).fields).toEqual([]);
+      expect(_sharedDenialRecordCount()).toBe(0);
     } finally {
       now.mockRestore();
     }

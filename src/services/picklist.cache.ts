@@ -142,14 +142,27 @@ interface CachedFields {
  */
 const sharedFields = new Map<string, CachedFields>();
 const sharedLoading = new Map<string, InFlight>();
-/** Authorization denials (401/403) seen per shared key; see PicklistCache.denialCounts. */
-const sharedDenialCounts = new Map<string, number>();
+/**
+ * Authorization denials (401/403) recorded per shared key, with how many loads
+ * for that key have started and not yet settled; see PicklistCache.denialCounts.
+ * A record exists only while at least one such load is unsettled.
+ */
+interface DenialRecord {
+  count: number;
+  pending: number;
+}
+const sharedDenialCounts = new Map<string, DenialRecord>();
 
 /** Reset the shared picklist store. Intended for tests only. */
 export function _resetSharedPicklistStore(): void {
   sharedFields.clear();
   sharedLoading.clear();
   sharedDenialCounts.clear();
+}
+
+/** Number of denial records the shared store currently holds. Intended for tests only. */
+export function _sharedDenialRecordCount(): number {
+  return sharedDenialCounts.size;
 }
 
 export class PicklistCache {
@@ -168,7 +181,7 @@ export class PicklistCache {
    * across instances for the same credential set (gateway mode builds one per
    * request).
    */
-  private denialCounts: Map<string, number>;
+  private denialCounts: Map<string, DenialRecord>;
   private keyPrefix: string;
   private maxEntries: number;
   private logger: Logger;
@@ -196,7 +209,7 @@ export class PicklistCache {
       this.loading = new Map();
       this.keyPrefix = '';
       this.maxEntries = Infinity;
-      this.denialCounts = new Map<string, number>();
+      this.denialCounts = new Map<string, DenialRecord>();
     }
   }
 
@@ -317,17 +330,41 @@ export class PicklistCache {
    * failure is settled by settleFailure. Rejects only on abort.
    */
   private async ownLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, signal: AbortSignal): Promise<FieldsLookup> {
-    const denialsAtStart = this.denialCount(key);
-    const loaded = await this.loadFields(entityType, signal);
-    if (!loaded.unavailable) {
-      this.store(key, loaded.fields);
-      return { fields: loaded.fields };
+    const denialsAtStart = this.beginLoad(key);
+    try {
+      const loaded = await this.loadFields(entityType, signal);
+      if (!loaded.unavailable) {
+        this.store(key, loaded.fields);
+        return { fields: loaded.fields };
+      }
+      return this.settleFailure(key, loaded.unavailable, stale, true, denialsAtStart);
+    } finally {
+      this.endLoad(key);
     }
-    return this.settleFailure(key, loaded.unavailable, stale, true, denialsAtStart);
   }
 
   private denialCount(key: string): number {
-    return this.denialCounts.get(key) ?? 0;
+    return this.denialCounts.get(key)?.count ?? 0;
+  }
+
+  /**
+   * Register a load for `key` and return the denial count it starts with.
+   * The record is kept until every load registered for the key has ended
+   * (endLoad), so a load that overlaps a denial still sees it.
+   */
+  private beginLoad(key: string): number {
+    const record = this.denialCounts.get(key) ?? { count: 0, pending: 0 };
+    record.pending += 1;
+    this.denialCounts.set(key, record);
+    return record.count;
+  }
+
+  /** A registered load settled (or was aborted): release the record once none is left. */
+  private endLoad(key: string): void {
+    const record = this.denialCounts.get(key);
+    if (!record) return;
+    record.pending -= 1;
+    if (record.pending <= 0) this.denialCounts.delete(key);
   }
 
   /**
@@ -351,7 +388,9 @@ export class PicklistCache {
     const entry = this.cache.get(key);
     if (entry && Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return { fields: entry.fields, unavailable: failure };
     if (failure.status === 401 || failure.status === 403) {
-      this.denialCounts.set(key, this.denialCount(key) + 1);
+      const record = this.denialCounts.get(key) ?? { count: 0, pending: 0 };
+      record.count += 1;
+      this.denialCounts.set(key, record);
       if (mayWrite) this.cache.delete(key);
       return { fields: [], unavailable: failure };
     }
@@ -374,7 +413,7 @@ export class PicklistCache {
   /** Start a load for `key`, replacing any in-flight one. Never rejects. */
   private startLoad(key: string, entityType: string, stale: FieldInfo[] | undefined, now: number): Promise<FieldsLookup> {
     const inFlight: InFlight = { startedAt: now, stale, promise: Promise.resolve({ fields: [] }) };
-    const denialsAtStart = this.denialCount(key);
+    const denialsAtStart = this.beginLoad(key);
     inFlight.promise = this.loadFields(entityType)
       .then((loaded): FieldsLookup => {
         // A load replaced as dead may still settle; it must not touch the
@@ -389,6 +428,7 @@ export class PicklistCache {
       .finally(() => {
         // A newer load may have replaced this one if it was taken for dead.
         if (this.loading.get(key) === inFlight) this.loading.delete(key);
+        this.endLoad(key);
       });
     this.loading.set(key, inFlight);
     return inFlight.promise;
