@@ -630,6 +630,19 @@ export class AutotaskService {
     }
   }
 
+  /**
+   * Preflight, before creating anything, who a later edit of ticket ticketId
+   * would be attributed to. This verifies the acting user's Autotask
+   * identity, not ticket-edit permission: Autotask decides edit rights when
+   * the write is sent.
+   *
+   * An explicit impersonation resource ID takes precedence over the
+   * acting-user email; with neither, the edit runs as the API user. Throws
+   * CallerEditPermissionError ('caller_identity_unverified', with ticketId)
+   * when the acting-user email does not resolve to exactly one active
+   * resource, and CallerIdentityLookupError (carrying the vendor HTTP
+   * status, when there was one) when the Resources lookup itself fails.
+   */
   async assertCallerCanEditTicket(ticketId: number) {
     const http = await this.ensureClient();
     try {

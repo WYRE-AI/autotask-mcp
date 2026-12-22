@@ -5,7 +5,7 @@ jest.mock('autotask-node', () => ({
 }));
 
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
-import { AutotaskHttpClient } from '../src/services/autotask-http';
+import { AutotaskHttpClient, _resetRateLimitCooldowns } from '../src/services/autotask-http';
 import { AutotaskService } from '../src/services/autotask.service';
 import {
   __resetImpersonationCacheForTests,
@@ -84,6 +84,7 @@ function mockApi({
 
 beforeEach(() => {
   _resetZoneUrlCache();
+  _resetRateLimitCooldowns();
   __resetImpersonationCacheForTests();
 });
 afterEach(() => jest.restoreAllMocks());
@@ -181,12 +182,66 @@ test('a structured 500 that only mentions impersonation is unconfirmed, not "not
   expect(isImpersonationRejected(username, email, operation)).toBe(false);
 });
 
-test('a failed acting-user lookup prevents both writes', async () => {
-  const writes = mockApi({ resourceLookupStatus: 500 });
+
+test.each([429, 500])('a failed acting-user lookup (HTTP %s) reports the vendor status and creates nothing', async (status) => {
+  const writes = mockApi({ resourceLookupStatus: status });
   const result = await append(email);
   expect(result.isError).toBe(true);
-  expect(result.content[0]?.text).toMatch(/identity could not be verified.*Nothing was created/);
+  const text = result.content[0]!.text;
+  expect(text).toContain('Could not look up the acting user');
+  expect(text).toContain('HTTP ' + status);
+  expect(text).toContain('Nothing was created');
+  expect(text).not.toMatch(/identity could not be verified/);
+  expect(text).not.toContain('lookup failed');
   expect(writes).toEqual([]);
+});
+
+test('a cached failed lookup keeps its vendor status for the next required write', async () => {
+  mockApi({ resourceLookupStatus: 429 });
+  await append(email);
+  const http = new AutotaskHttpClient(username, 'secret', 'code', apiUrl, logger, undefined, email);
+  await expect(http.assertCallerIdentityForWrite('PATCH', '/Tickets')).rejects.toMatchObject({
+    name: 'CallerIdentityLookupError',
+    status: 429,
+  });
+});
+
+test('an ordinary write still falls back to the API user when the acting-user lookup fails', async () => {
+  const writes = mockApi({ resourceLookupStatus: 500 });
+  const http = new AutotaskHttpClient(username, 'secret', 'code', apiUrl, logger, undefined, email);
+  await http.update('Tickets', 100, { resolution: 'Updated' });
+  expect(writes).toEqual([{ route: operation, impersonation: undefined }]);
+});
+
+test('the acting-user lookup failing after the time entry was created leaves the Resolution not updated, with the vendor status', async () => {
+  let created = false;
+  const writes = mockApi({ afterCreate: () => { created = true; __resetImpersonationCacheForTests(); } });
+  const inner = jest.mocked(global.fetch).getMockImplementation()!;
+  jest.mocked(global.fetch).mockImplementation(async (url, init) => {
+    if (created && new URL(String(url)).pathname.endsWith('/Resources/query')) {
+      return Response.json({ errors: ['lookup failed'] }, { status: 503 });
+    }
+    return inner(url, init);
+  });
+  const result = await append(email);
+  expect(result.isError).toBeFalsy();
+  const { data } = JSON.parse(result.content[0]!.text);
+  expect(data).toMatchObject({ timeEntryId: 4242, timeEntryCreated: true, resolutionAppended: false });
+  expect(data.resolutionWriteUnconfirmed).toBeUndefined();
+  expect(data.warning).toMatch(/was NOT updated: looking up the acting user's Autotask resource failed \(HTTP 503\)/);
+  expect(data.warning).toMatch(/do NOT create it again/);
+  expect(writes).toEqual([{ route: 'POST /TimeEntries', impersonation: '77' }]);
+});
+
+test.each([
+  { status: 403, detail: 'Forbidden' },
+  { status: 500, detail: 'The logged in Resource does not have the adequate permissions to update this entity type.' },
+])('a refused impersonated edit (HTTP $status) reports the vendor status without the vendor body', async (denial) => {
+  mockApi({ denial });
+  const result = await append(email);
+  const { data } = JSON.parse(result.content[0]!.text);
+  expect(data.warning).toContain('caller lacks edit rights on the ticket (HTTP ' + denial.status + ')');
+  expect(data.warning).not.toContain(denial.detail);
 });
 
 test('more than one active resource with the email prevents both writes', async () => {

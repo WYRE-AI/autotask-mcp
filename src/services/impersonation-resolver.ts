@@ -63,7 +63,17 @@ export type ResolveOutcome = 'matched' | 'no-match' | 'ambiguous' | 'inactive' |
 interface CacheEntry {
   resourceId: number | null;
   outcome: ResolveOutcome;
+  /** Vendor HTTP status of a failed lookup, when the failure had one. */
+  status?: number;
   expiresAt: number;
+}
+
+/** Result of an acting-user resource lookup, including why it did not match. */
+export interface ResourceLookup {
+  resourceId?: number;
+  outcome: ResolveOutcome;
+  /** Set only when outcome is 'error' and the failure carried an HTTP status. */
+  status?: number;
 }
 
 const DEFAULT_HIT_TTL_MS = 15 * 60_000;
@@ -83,7 +93,7 @@ function ttlFromEnv(name: string, fallback: number): number {
 }
 
 const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<number | undefined>>();
+const inflight = new Map<string, Promise<ResourceLookup>>();
 const rejections = new Map<string, number>();
 let now: () => number = () => Date.now();
 
@@ -92,14 +102,14 @@ export function impersonationCacheKey(username: string, email: string): string {
   return createHash('sha256').update(`${username.toLowerCase()}\n${email}`).digest('hex');
 }
 
-function store(key: string, resourceId: number | null, outcome: ResolveOutcome, ttlMs: number): void {
+function store(key: string, resourceId: number | null, outcome: ResolveOutcome, ttlMs: number, status?: number): void {
   if (cache.size >= MAX_ENTRIES && !cache.has(key)) {
     // Drop the oldest insertion; Map preserves insertion order.
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.delete(key);
-  cache.set(key, { resourceId, outcome, expiresAt: now() + ttlMs });
+  cache.set(key, { resourceId, outcome, ...(status !== undefined && { status }), expiresAt: now() + ttlMs });
 }
 
 export interface ResourceQueryClient {
@@ -143,6 +153,21 @@ export async function resolveResourceIdByEmail(
   email: string,
   logger: { debug: (msg: string) => void }
 ): Promise<number | undefined> {
+  return (await resolveResourceLookupByEmail(client, username, email, logger)).resourceId;
+}
+
+/**
+ * Like resolveResourceIdByEmail, but also reports the outcome, so a caller
+ * can tell a failed lookup (outcome 'error', with the vendor HTTP status
+ * when there was one) apart from a definite no-match, ambiguous or inactive
+ * result. A cached error keeps the status of the lookup that failed.
+ */
+export async function resolveResourceLookupByEmail(
+  client: ResourceQueryClient,
+  username: string,
+  email: string,
+  logger: { debug: (msg: string) => void }
+): Promise<ResourceLookup> {
   // Normalize at the boundary: programmatic callers may not have gone through
   // parseActingUserEmail, and the key, query and comparison must agree.
   email = email.trim().toLowerCase();
@@ -150,12 +175,16 @@ export async function resolveResourceIdByEmail(
   const tag = key.slice(0, 12);
   const hit = cache.get(key);
   if (hit && hit.expiresAt > now()) {
-    return hit.resourceId ?? undefined;
+    return {
+      ...(hit.resourceId !== null && { resourceId: hit.resourceId }),
+      outcome: hit.outcome,
+      ...(hit.status !== undefined && { status: hit.status }),
+    };
   }
   const pending = inflight.get(key);
   if (pending) return pending;
 
-  const lookup = (async () => {
+  const lookup = (async (): Promise<ResourceLookup> => {
     try {
       // Filter to active resources upstream so uniqueness is never judged
       // from a truncated list: a full page means "too many to be sure".
@@ -181,14 +210,18 @@ export async function resolveResourceIdByEmail(
           ? `Acting-user impersonation [${tag}]: matched resource ${resourceId}`
           : `Acting-user impersonation [${tag}]: ${outcome}; acting as the API user`
       );
-      return resourceId ?? undefined;
+      return {
+        ...(resourceId !== null && { resourceId }),
+        outcome: resourceId !== null ? 'matched' : outcome,
+      };
     } catch (err) {
-      store(key, null, 'error', ERROR_TTL_MS);
       const status = (err as { status?: number })?.status;
+      const httpStatus = typeof status === 'number' ? status : undefined;
+      store(key, null, 'error', ERROR_TTL_MS, httpStatus);
       logger.debug(
         `Acting-user impersonation [${tag}]: lookup failed${status ? ` (HTTP ${status})` : ''}; acting as the API user`
       );
-      return undefined;
+      return { outcome: 'error' as const, ...(httpStatus !== undefined && { status: httpStatus }) };
     } finally {
       inflight.delete(key);
     }

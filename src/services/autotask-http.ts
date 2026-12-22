@@ -13,7 +13,7 @@ import {
   impersonationOperation,
   isImpersonationRejected,
   markImpersonationRejected,
-  resolveResourceIdByEmail,
+  resolveResourceLookupByEmail,
 } from './impersonation-resolver';
 
 export interface QueryFilter {
@@ -116,6 +116,20 @@ export function rawRequestPathShape(path: string): string {
  */
 export const AUTOTASK_MAX_PAGE_SIZE = 500;
 
+/**
+ * Raised when a write that must be attributed to the acting user cannot be,
+ * either because the acting user's Autotask identity could not be verified
+ * (code 'caller_identity_unverified') or because Autotask refused the
+ * impersonated ticket edit (code 'ticket_edit_denied').
+ *
+ * The identity checks behind it verify who the write is attributed to, not
+ * whether that person may edit the ticket; ticket-edit rights are decided by
+ * Autotask when the write is sent. status is the vendor HTTP status when
+ * Autotask answered with one (for example 403, or the structured
+ * "adequate permissions" 500); it is unset when the identity could not be
+ * verified before any vendor answer. ticketId is the ticket being edited,
+ * when known.
+ */
 export class CallerEditPermissionError extends Error {
   constructor(
     public readonly code: 'caller_identity_unverified' | 'ticket_edit_denied',
@@ -125,6 +139,26 @@ export class CallerEditPermissionError extends Error {
   ) {
     super(message);
     this.name = 'CallerEditPermissionError';
+  }
+}
+
+/**
+ * Raised when a write that requires the acting user's identity could not
+ * look that identity up, because the Resources lookup itself failed (for
+ * example HTTP 429 or 500, or a network error). This is a vendor or
+ * transport failure, not an unverified identity: status carries the vendor
+ * HTTP status when the lookup got an answer, so callers can surface it and
+ * honour a rate-limit response. The write was never sent.
+ */
+export class CallerIdentityLookupError extends Error {
+  readonly status?: number;
+
+  constructor(status?: number) {
+    super(
+      "Looking up the acting user's Autotask resource failed" + (status !== undefined ? " (HTTP " + status + ")" : "") + ". The write was not sent.",
+    );
+    this.name = 'CallerIdentityLookupError';
+    if (status !== undefined) this.status = status;
   }
 }
 
@@ -531,19 +565,49 @@ export class AutotaskHttpClient {
    * notes, time entries and other writes, not changing what reads return.
    */
   private async impersonationFor(method: string, path: string): Promise<Impersonation | undefined> {
-    if (this.impersonationResourceId !== undefined) {
-      return { resourceId: this.impersonationResourceId, source: 'explicit' };
-    }
-    if (!this.actingUserEmail) return undefined;
-    const verb = method.toUpperCase();
-    if (verb === 'GET' || verb === 'HEAD' || isAutotaskQueryRead(verb, path)) return undefined;
-    if (isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(verb, path))) {
-      return undefined;
-    }
-    const resourceId = await resolveResourceIdByEmail(this, this.username, this.actingUserEmail, this.logger);
-    return resourceId === undefined ? undefined : { resourceId, source: 'email' };
+    return (await this.impersonationLookup(method, path)).impersonation;
   }
 
+  /**
+   * impersonationFor, plus whether the acting-user lookup itself failed (and
+   * the vendor HTTP status of that failure). Ordinary writes ignore the
+   * failure and act as the API user; writes that require the caller's
+   * identity report it instead.
+   */
+  private async impersonationLookup(
+    method: string,
+    path: string,
+  ): Promise<{ impersonation?: Impersonation; lookupFailed?: boolean; lookupStatus?: number }> {
+    if (this.impersonationResourceId !== undefined) {
+      return { impersonation: { resourceId: this.impersonationResourceId, source: 'explicit' } };
+    }
+    if (!this.actingUserEmail) return {};
+    const verb = method.toUpperCase();
+    if (verb === 'GET' || verb === 'HEAD' || isAutotaskQueryRead(verb, path)) return {};
+    if (isImpersonationRejected(this.username, this.actingUserEmail, impersonationOperation(verb, path))) {
+      return {};
+    }
+    const lookup = await resolveResourceLookupByEmail(this, this.username, this.actingUserEmail, this.logger);
+    if (lookup.outcome === 'error') {
+      return { lookupFailed: true, ...(lookup.status !== undefined && { lookupStatus: lookup.status }) };
+    }
+    return lookup.resourceId === undefined
+      ? {}
+      : { impersonation: { resourceId: lookup.resourceId, source: 'email' } };
+  }
+
+  /**
+   * Decide, without sending anything, who a write is attributed to:
+   * 'explicit' when an explicit impersonation resource ID is configured (it
+   * takes precedence over the acting-user email), 'acting-user' when the
+   * acting-user email resolved to exactly one active resource, or 'api-user'
+   * when no acting-user email is set.
+   *
+   * This verifies the acting user's identity, not ticket-edit permission.
+   * Throws CallerEditPermissionError ('caller_identity_unverified') when an
+   * acting-user email is set but did not resolve to one active resource, or
+   * a previous impersonation rejection applies to this operation.
+   */
   private callerIdentityForWrite(
     method: string,
     path: string,
@@ -560,12 +624,26 @@ export class AutotaskHttpClient {
     return { mode: 'acting-user', resourceId: impersonation.resourceId };
   }
 
+  /**
+   * Preflight who a write to method path would be attributed to, without
+   * sending the write. See callerIdentityForWrite for the modes, the
+   * explicit-ID precedence and API-user mode. This verifies identity, not
+   * ticket-edit permission.
+   *
+   * Throws CallerEditPermissionError ('caller_identity_unverified') when the
+   * acting-user email does not resolve to exactly one active resource, and
+   * CallerIdentityLookupError (carrying the vendor HTTP status, when there
+   * was one) when the Resources lookup itself fails.
+   */
   async assertCallerIdentityForWrite(
     method: string,
     path: string,
   ): Promise<{ mode: 'explicit' | 'acting-user' | 'api-user'; resourceId?: number }> {
-    const impersonation = await this.impersonationFor(method, path);
-    return this.callerIdentityForWrite(method, path, impersonation);
+    const lookup = await this.impersonationLookup(method, path);
+    if (lookup.lookupFailed && this.actingUserEmail && this.impersonationResourceId === undefined) {
+      throw new CallerIdentityLookupError(lookup.lookupStatus);
+    }
+    return this.callerIdentityForWrite(method, path, lookup.impersonation);
   }
 
   private async baseUrl(signal?: AbortSignal): Promise<string> {
@@ -622,9 +700,18 @@ export class AutotaskHttpClient {
     assertNotCoolingDown(cooldownKey);
     // Resolved before taking a slot: an email lookup is itself a request and
     // must not wait behind the slot this call would be holding.
-    let impersonation = await this.impersonationFor(method, path);
+    let impersonation: Impersonation | undefined;
     const ticketId = requireCallerIdentity && /^\/Tickets(?:\/|$)/i.test(path) ? body?.id : undefined;
-    if (requireCallerIdentity) this.callerIdentityForWrite(method, path, impersonation, ticketId);
+    if (requireCallerIdentity) {
+      const lookup = await this.impersonationLookup(method, path);
+      if (lookup.lookupFailed && this.actingUserEmail && this.impersonationResourceId === undefined) {
+        throw new CallerIdentityLookupError(lookup.lookupStatus);
+      }
+      impersonation = lookup.impersonation;
+      this.callerIdentityForWrite(method, path, impersonation, ticketId);
+    } else {
+      impersonation = await this.impersonationFor(method, path);
+    }
     const release = await acquireTenantSlot(cooldownKey, signal, () => abortError(method, path));
     try {
       // A sibling call may have armed the cooldown while we waited.
