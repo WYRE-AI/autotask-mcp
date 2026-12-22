@@ -21,6 +21,20 @@ function abortable(signal?: AbortSignal): Promise<FieldInfo[]> {
   });
 }
 
+describe('PicklistCache empty results', () => {
+  it.each([['unsignalled', false], ['signalled', true]])('does not cache an empty %s load', async (_name, signalled) => {
+    const fn = jest.fn(async (): Promise<FieldInfo[]> => []);
+    const cache = new PicklistCache(logger as any, fn);
+    const opts = signalled ? { signal: new AbortController().signal } : undefined;
+
+    await expect(cache.getFields('Tickets', opts)).resolves.toEqual([]);
+    fn.mockImplementation(async () => FIELDS);
+    await expect(cache.getFields('Tickets', opts)).resolves.toEqual(FIELDS);
+    await expect(cache.getFields('Tickets', opts)).resolves.toEqual(FIELDS);
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('PicklistCache signalled loads', () => {
   it('does not cache an aborted load; the next call reloads and caches', async () => {
     const fn = jest.fn((_entity: string, opts?: { signal?: AbortSignal }) => abortable(opts?.signal));

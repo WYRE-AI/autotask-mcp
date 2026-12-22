@@ -853,8 +853,9 @@ export class AutotaskHttpClient {
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
       return ((res as any)?.item ?? (res as any)) || null;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 404')) return null;
+      // The status, not the message: a 500 whose body mentions "HTTP 404" is
+      // a vendor failure, not a missing record.
+      if ((err as { status?: number })?.status === 404) return null;
       throw err;
     }
   }

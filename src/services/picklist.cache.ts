@@ -60,7 +60,7 @@ export class PicklistCache {
     // promise other callers are sharing, and cached only on success.
     if (opts?.signal) {
       const fields = await this.loadFields(entityType, opts.signal);
-      this.cache.set(entityType, fields);
+      this.store(entityType, fields);
       return fields;
     }
 
@@ -70,7 +70,7 @@ export class PicklistCache {
 
     try {
       const fields = await loadPromise;
-      this.cache.set(entityType, fields);
+      this.store(entityType, fields);
       return fields;
     } finally {
       this.loading.delete(entityType);
@@ -121,6 +121,14 @@ export class PicklistCache {
     } else {
       this.cache.clear();
     }
+  }
+
+  /**
+   * Cache a loaded field list. Every entity has fields, so an empty list is an
+   * empty or malformed vendor response: never cache it, so the next call retries.
+   */
+  private store(entityType: string, fields: FieldInfo[]): void {
+    if (fields.length > 0) this.cache.set(entityType, fields);
   }
 
   private async loadFields(entityType: string, signal?: AbortSignal): Promise<FieldInfo[]> {

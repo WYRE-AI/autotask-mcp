@@ -538,6 +538,12 @@ export class AutotaskToolHandler {
       out.error = status !== undefined ? `labels: HTTP ${status}` : 'labels could not be read';
       return out;
     }
+    if (fields.length === 0) {
+      // HTTP 200 with an empty or malformed body. Labels stay as the IDs.
+      this.logger.warn(`Created ticket ${id}: field info came back empty, so picklist labels could not be read`);
+      out.error = 'labels could not be read';
+      return out;
+    }
     const label = (fieldName: string, value: number): string | undefined =>
       fields
         .find(f => f.name === fieldName)

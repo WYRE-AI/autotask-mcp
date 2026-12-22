@@ -172,6 +172,49 @@ function stalled(init: any, seen: AbortSignal[]): Promise<Response> {
   });
 }
 
+describe('autotask_create_ticket read-back vendor failures', () => {
+  test('a 500 whose body mentions HTTP 404 is reported as HTTP 500, not as not found', async () => {
+    jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
+      if ((init?.method ?? 'GET') === 'POST' && String(url).endsWith('/Tickets')) return respond(200, { itemId: 12345 });
+      return respond(500, { errors: ['Dependent service returned HTTP 404'] });
+    });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+    const result = await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 });
+    expect(result.isError).toBeFalsy();
+    const body = parse(result);
+    expect(body.data).toBe(12345);
+    expect(body.ticket.error).toBe('HTTP 500');
+  });
+
+  test('a real 404 is still reported as not found', async () => {
+    mockAutotask({ getStatus: 404 });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+    const body = parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
+    expect(body.data).toBe(12345);
+    expect(body.ticket.error).toBe('not found on read-back');
+  });
+
+  test('empty field info is reported and not cached; the next create gets its labels', async () => {
+    let fieldInfo: unknown = {};
+    jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
+      const u = String(url);
+      if ((init?.method ?? 'GET') === 'POST' && u.endsWith('/Tickets')) return respond(200, { itemId: 12345 });
+      if (u.includes('/Tickets/entityInformation/fields')) return respond(200, fieldInfo);
+      return respond(200, { item: ticket });
+    });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+
+    const first = parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
+    expect(first.data).toBe(12345);
+    expect(first.ticket).toMatchObject({ ticketNumber: 'T20260101.0001', queueID: 8, statusID: 1, error: 'labels could not be read' });
+
+    fieldInfo = FIELDS;
+    const second = parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
+    expect(second.ticket).toMatchObject({ queue: 'Service Desk', status: 'New' });
+    expect(second.ticket.error).toBeUndefined();
+  });
+});
+
 describe('autotask_create_ticket read-back deadline', () => {
   afterEach(() => jest.useRealTimers());
 
