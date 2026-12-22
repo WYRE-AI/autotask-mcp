@@ -486,6 +486,14 @@ function assertSafeRelativePath(path: string): void {
 }
 
 /**
+ * True when Autotask answered 404. Tests the status, not the message: a 500
+ * whose body mentions "HTTP 404" is a vendor failure, not a missing record.
+ */
+function isNotFound(err: unknown): boolean {
+  return (err as { status?: number } | undefined)?.status === 404;
+}
+
+/**
  * Minimal HTTP client for the Autotask REST API.
  *
  * All public methods:
@@ -839,8 +847,7 @@ export class AutotaskHttpClient {
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
       return ((res as any)?.item ?? (res as any)) || null;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 404')) return null;
+      if (isNotFound(err)) return null;
       throw err;
     }
   }
@@ -1038,8 +1045,7 @@ export class AutotaskHttpClient {
       );
       return ((res as any)?.item ?? (res as any)) || null;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 404')) return null;
+      if (isNotFound(err)) return null;
       throw err;
     }
   }
@@ -1075,8 +1081,7 @@ export class AutotaskHttpClient {
       );
       return res?.items || [];
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('HTTP 404')) {
+      if (isNotFound(err)) {
         // Fallback: GET /{Parent}/{id}/{Child} returns { items: [...] }
         const res = await this.request<QueryResponse<T>>(
           'GET',
