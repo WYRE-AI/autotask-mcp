@@ -213,3 +213,143 @@ describe('bounded warm-up budget', () => {
     expect(failing).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('single-flight in-flight deduplication and auth denial handling', () => {
+  it('coalesces concurrent MappingService.create() calls for the same tenant when warm-up exceeds budget', async () => {
+    let resolveCompanies!: (v: Array<{ id: number; companyName: string }>) => void;
+    let resolveResources!: (v: Array<{ id: number; firstName: string; lastName: string }>) => void;
+
+    const listAllCompanies = jest.fn().mockImplementation(
+      () => new Promise((r) => { resolveCompanies = r; })
+    );
+    const searchResources = jest.fn().mockImplementation(
+      () => new Promise((r) => { resolveResources = r; })
+    );
+
+    const services = Array.from({ length: 10 }, () =>
+      makeMockService({ listAllCompanies, searchResources })
+    );
+
+    // Fire 10 concurrent gateway-mode requests for the same tenant while
+    // pagination is slower than the 30ms warm-up budget.
+    const instances = await Promise.all(
+      services.map((svc) =>
+        MappingService.create(svc, mockLogger, {
+          tenantKey: 'hmac-tenant-singleflight',
+          warmWaitMs: 30,
+        })
+      )
+    );
+
+    // Only ONE background company walk and ONE resource walk should have started.
+    expect(listAllCompanies).toHaveBeenCalledTimes(1);
+    expect(searchResources).toHaveBeenCalledTimes(1);
+
+    // Complete the single in-flight walks; every instance shares the populated cache.
+    resolveCompanies([{ id: 42, companyName: 'Coalesced Corp' }]);
+    resolveResources([{ id: 7, firstName: 'Ada', lastName: 'Lovelace' }]);
+    await new Promise((r) => setImmediate(r));
+
+    for (const inst of instances) {
+      expect(await inst.getCompanyName(42)).toBe('Coalesced Corp');
+      expect(await inst.getResourceName(7)).toBe('Ada Lovelace');
+    }
+    expect(listAllCompanies).toHaveBeenCalledTimes(1);
+    expect(searchResources).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps in-flight warm-ups strictly isolated across different tenant credential keys', async () => {
+    const svcA = makeMockService({
+      listAllCompanies: jest.fn().mockImplementation(hang),
+      searchResources: jest.fn().mockImplementation(hang),
+    });
+    const svcB = makeMockService({
+      listAllCompanies: jest.fn().mockResolvedValue([{ id: 1, companyName: 'Tenant B Only' }]),
+      searchResources: jest.fn().mockResolvedValue([{ id: 9, firstName: 'Grace', lastName: 'Hopper' }]),
+    });
+
+    // Tenant A's warm-up hangs past budget; Tenant B must warm independently
+    // and never receive or wait on Tenant A's promise.
+    const [instA, instB] = await Promise.all([
+      MappingService.create(svcA, mockLogger, { tenantKey: 'hmac-a', warmWaitMs: 30 }),
+      MappingService.create(svcB, mockLogger, { tenantKey: 'hmac-b', warmWaitMs: 500 }),
+    ]);
+
+    expect(await instB.getCompanyName(1)).toBe('Tenant B Only');
+    expect(await instB.getResourceName(9)).toBe('Grace Hopper');
+    expect(instA.getCacheStats().companies.count).toBe(0);
+    expect(svcA.listAllCompanies).toHaveBeenCalledTimes(1);
+    expect(svcB.listAllCompanies).toHaveBeenCalledTimes(1);
+  });
+
+  it('purges cached data and evicts the tenant entry on 401/403 without poisoning the store', async () => {
+    // First warm Tenant A successfully.
+    const okSvc = makeMockService({
+      listAllCompanies: jest.fn().mockResolvedValue([{ id: 1, companyName: 'Secret Tenant Co' }]),
+      searchResources: jest.fn().mockResolvedValue([{ id: 10, firstName: 'Jane', lastName: 'Doe' }]),
+    });
+    const warmed = new MappingService(okSvc, mockLogger, 1 /* 1ms expiry */, false, 'hmac-revoked', 200);
+    await warmed.ensureInitialized();
+    expect(await warmed.getCompanyName(1)).toBe('Secret Tenant Co');
+    expect(_tenantCacheStoreSize()).toBe(1);
+
+    // Credentials are revoked (HTTP 401) before the next refresh.
+    await new Promise((r) => setTimeout(r, 5));
+    const authErr = Object.assign(new Error('Unauthorized'), { status: 401 });
+    const revokedSvc = makeMockService({
+      listAllCompanies: jest.fn().mockRejectedValue(authErr),
+      searchResources: jest.fn().mockRejectedValue(authErr),
+      getCompany: jest.fn().mockRejectedValue(authErr),
+    });
+
+    const next = new MappingService(revokedSvc, mockLogger, 1, false, 'hmac-revoked', 200);
+    // Must NOT serve the stale cached name after 401, and must evict the tenant entry.
+    expect(await next.getCompanyName(1)).toBeNull();
+    expect(next.getCacheStats().companies.count).toBe(0);
+    expect(next.getCacheStats().resources.count).toBe(0);
+    expect(_tenantCacheStoreSize()).toBe(0);
+  });
+
+  it('evicts on 403 even on initial cold warm-up so rejected credentials leave nothing behind', async () => {
+    const forbiddenErr = Object.assign(new Error('Forbidden'), { status: 403 });
+    const svc = makeMockService({
+      listAllCompanies: jest.fn().mockRejectedValue(forbiddenErr),
+      searchResources: jest.fn().mockRejectedValue(forbiddenErr),
+    });
+
+    await MappingService.create(svc, mockLogger, { tenantKey: 'hmac-403', warmWaitMs: 200 });
+    expect(_tenantCacheStoreSize()).toBe(0);
+  });
+
+  it('replaces a dead in-flight refresh after 120s and ignores late settlement from the dead load', async () => {
+    let resolveDead!: (v: Array<{ id: number; companyName: string }>) => void;
+    const deadWalk = jest.fn().mockImplementation(
+      () => new Promise((r) => { resolveDead = r; })
+    );
+    const liveWalk = jest.fn().mockResolvedValue([{ id: 1, companyName: 'Fresh Winner' }]);
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    let fakeNow = 1_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+
+    try {
+      const svc1 = makeMockService({ listAllCompanies: deadWalk });
+      await MappingService.create(svc1, mockLogger, { tenantKey: 'hmac-dead', warmWaitMs: 20 });
+      expect(deadWalk).toHaveBeenCalledTimes(1);
+
+      // Advance clock past the 120s dead-load threshold.
+      fakeNow += 125_000;
+      const svc2 = makeMockService({ listAllCompanies: liveWalk });
+      const inst2 = await MappingService.create(svc2, mockLogger, { tenantKey: 'hmac-dead', warmWaitMs: 200 });
+      expect(liveWalk).toHaveBeenCalledTimes(1);
+      expect(await inst2.getCompanyName(1)).toBe('Fresh Winner');
+
+      // Late settlement of the superseded dead walk must NOT overwrite the fresh cache.
+      resolveDead([{ id: 1, companyName: 'Stale Zombie' }]);
+      await new Promise((r) => setImmediate(r));
+      expect(await inst2.getCompanyName(1)).toBe('Fresh Winner');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});

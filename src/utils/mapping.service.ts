@@ -5,6 +5,7 @@
 
 import { AutotaskService } from '../services/autotask.service.js';
 import { Logger } from './logger.js';
+import { vendorStatus } from './vendor-error.js';
 
 export interface MappingCache {
   companies: Map<number, string>;
@@ -21,18 +22,36 @@ export interface MappingResult {
   found: boolean;
 }
 
+interface InFlightRefresh {
+  promise: Promise<void>;
+  startedAt: number;
+}
+
+interface TenantEntry {
+  cache: MappingCache;
+  lastAccess: number;
+  companyRefresh: InFlightRefresh | null;
+  resourceRefresh: InFlightRefresh | null;
+  /** Set on 401/403 so a concurrent refresh on this evicted entry cannot repopulate it. */
+  denied: boolean;
+}
+
 /**
  * How long a request is allowed to block on cache warm-up before proceeding
  * with fallback (per-ID) lookups. The full pre-warm walks EVERY company in
  * the tenant (thousands of records for large MSPs, taking 30s+), which
  * exceeds the gateway's tool-call timeout — so responses must never wait
- * for it. The warm-up
- * continues in the background and lands in the shared tenant store for
- * subsequent requests.
+ * for it. The warm-up continues in the background and lands in the shared
+ * tenant store for subsequent requests.
  */
 const WARM_WAIT_BUDGET_MS = 2_500;
 const TENANT_CACHE_MAX_ENTRIES = 500;
 const TENANT_CACHE_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+/**
+ * An in-flight refresh older than this is treated as dead and replaced so a
+ * cancelled or wedged request cannot strand a tenant's refresh slot forever.
+ */
+const REFRESH_DEAD_AFTER_MS = 120_000;
 
 /**
  * Cross-request cache store, keyed by tenant credential HMAC
@@ -40,14 +59,31 @@ const TENANT_CACHE_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
  *
  * In gateway mode a new MappingService is constructed per request; without
  * this store every request re-ran the full company pre-warm (30s+ on large
- * tenants), stalling responses past the gateway timeout. Sharing the DATA
- * across requests with matching credentials keeps requests fast while
- * preserving isolation between credential sets (incident 2026-06-03).
+ * tenants), stalling responses past the gateway timeout. Sharing BOTH the
+ * cached data AND the in-flight refresh promises per credential set ensures
+ * concurrent gateway requests for the same tenant coalesce onto a single
+ * background walk instead of piling up duplicate multi-page fetches in heap,
+ * while preserving strict isolation between credential sets (incident 2026-06-03).
+ *
  * Lookups drop entries idle for more than two hours and keep at most 500
  * credential sets, evicting the least recently accessed first. Existing
- * instances keep their cache objects after eviction.
+ * instances keep their entry references after eviction.
  */
-const tenantCacheStore = new Map<string, { cache: MappingCache; lastAccess: number }>();
+const tenantCacheStore = new Map<string, TenantEntry>();
+
+function makeEmptyEntry(now: number): TenantEntry {
+  return {
+    cache: {
+      companies: new Map<number, string>(),
+      resources: new Map<number, string>(),
+      lastUpdated: { companies: null, resources: null },
+    },
+    lastAccess: now,
+    companyRefresh: null,
+    resourceRefresh: null,
+    denied: false,
+  };
+}
 
 /**
  * Reset the tenant cache store. Intended for tests only.
@@ -61,7 +97,7 @@ export function _tenantCacheStoreSize(): number {
   return tenantCacheStore.size;
 }
 
-function tenantCacheFor(tenantKey: string): MappingCache {
+function tenantEntryFor(tenantKey: string): TenantEntry {
   const now = Date.now();
   for (const [key, entry] of tenantCacheStore) {
     if (now - entry.lastAccess > TENANT_CACHE_IDLE_TTL_MS) {
@@ -69,33 +105,36 @@ function tenantCacheFor(tenantKey: string): MappingCache {
     }
   }
 
-  const cache = tenantCacheStore.get(tenantKey)?.cache ?? {
-    companies: new Map<number, string>(),
-    resources: new Map<number, string>(),
-    lastUpdated: { companies: null, resources: null },
-  };
+  const entry = tenantCacheStore.get(tenantKey) ?? makeEmptyEntry(now);
+  entry.lastAccess = now;
   tenantCacheStore.delete(tenantKey);
-  tenantCacheStore.set(tenantKey, { cache, lastAccess: now });
+  tenantCacheStore.set(tenantKey, entry);
 
   while (tenantCacheStore.size > TENANT_CACHE_MAX_ENTRIES) {
     const oldest = tenantCacheStore.keys().next();
     if (oldest.done) break;
     tenantCacheStore.delete(oldest.value);
   }
-  return cache;
+  return entry;
+}
+
+function extractHttpStatus(error: unknown): number | undefined {
+  const direct = vendorStatus(error);
+  if (direct !== undefined) return direct;
+  const respStatus = (error as { response?: { status?: unknown } })?.response?.status;
+  return typeof respStatus === 'number' ? respStatus : undefined;
 }
 
 export class MappingService {
   // Per-instance init promise (coalesces concurrent initializeCache calls
-  // on the SAME instance). Must NOT be static — a class-level singleton
-  // would bind every tenant's request to whichever AutotaskService warmed
-  // the cache first, leaking that tenant's company/resource names into
-  // every other tenant's response. See incident on 2026-06-03.
+  // on the SAME instance). Cross-instance coalescing for the SAME tenant
+  // happens on this.entry.companyRefresh / this.entry.resourceRefresh, scoped
+  // strictly by the tenant credential HMAC (never a global singleton).
   private initPromise: Promise<void> | null = null;
-  private refreshCompanyPromise: Promise<void> | null = null;
-  private refreshResourcePromise: Promise<void> | null = null;
 
+  private entry: TenantEntry;
   private cache: MappingCache;
+  private normalizedTenantKey: string | null;
   private autotaskService: AutotaskService;
   private logger: Logger;
   private cacheExpiryMs: number;
@@ -118,28 +157,24 @@ export class MappingService {
     this.cacheExpiryMs = cacheExpiryMs;
     this.lazyLoading = lazyLoading;
     this.warmWaitMs = warmWaitMs;
-    // With a tenantKey, cache DATA is shared across instances of the same
-    // tenant via tenantCacheStore (see its doc comment). Without one (tests,
-    // or credentials not yet known), fall back to instance-local data.
-    this.cache = tenantKey
-      ? tenantCacheFor(tenantKey.toLowerCase())
-      : {
-          companies: new Map<number, string>(),
-          resources: new Map<number, string>(),
-          lastUpdated: {
-            companies: null,
-            resources: null,
-          },
-        };
+    // With a tenantKey, cache data and in-flight refresh state are shared
+    // across instances of the same tenant via tenantCacheStore. Without one
+    // (tests, or credentials not yet known), fall back to an instance-local
+    // entry.
+    this.normalizedTenantKey = tenantKey ? tenantKey.toLowerCase() : null;
+    this.entry = this.normalizedTenantKey
+      ? tenantEntryFor(this.normalizedTenantKey)
+      : makeEmptyEntry(Date.now());
+    this.cache = this.entry.cache;
   }
 
   /**
    * Construct and initialize a per-tenant MappingService instance.
    *
    * **MUST be called once per AutotaskService (i.e. once per request in
-   * gateway mode), NEVER reused across tenants.** Concurrent calls on the
-   * same instance coalesce via `this.initPromise`; cross-instance calls are
-   * fully independent.
+   * gateway mode), NEVER reused across tenants.** Concurrent calls for the
+   * same tenant key share one in-flight company/resource refresh; calls for
+   * different tenant keys are completely isolated.
    *
    * Replaces the previous static-singleton `getInstance()` which leaked
    * cached company/resource names across tenants (incident 2026-06-03).
@@ -164,8 +199,8 @@ export class MappingService {
     // Kick off the warm-up but only block for the budget: the full company
     // pre-warm takes 30s+ on large tenants, which is longer than the
     // gateway's tool-call timeout. If it doesn't finish in time, the caller
-    // proceeds with per-ID fallback lookups and the warm-up completes in
-    // the background (landing in the shared tenant store when keyed).
+    // proceeds with per-ID fallback lookups and the single in-flight warm-up
+    // completes in the background (landing in the shared tenant store when keyed).
     await instance.waitWithBudget(instance.ensureInitialized(), 'warm-up');
     return instance;
   }
@@ -259,8 +294,27 @@ export class MappingService {
   }
 
   /**
+   * Purge cached data and evict the shared tenant entry on 401/403 so
+   * revoked or rejected credentials never serve previously cached names
+   * and leave no poisoned entry in tenantCacheStore.
+   */
+  private invalidateOnAuthDenial(): void {
+    this.entry.denied = true;
+    this.cache.companies.clear();
+    this.cache.resources.clear();
+    this.cache.lastUpdated.companies = null;
+    this.cache.lastUpdated.resources = null;
+    this.entry.companyRefresh = null;
+    this.entry.resourceRefresh = null;
+    if (this.normalizedTenantKey && tenantCacheStore.get(this.normalizedTenantKey) === this.entry) {
+      tenantCacheStore.delete(this.normalizedTenantKey);
+    }
+  }
+
+  /**
    * Refresh cache if needed (expired). Each refresh method coalesces concurrent
-   * callers internally via refreshCompanyPromise / refreshResourcePromise.
+   * callers across instances for the same tenant via entry.companyRefresh /
+   * entry.resourceRefresh.
    */
   private async refreshCacheIfNeeded(): Promise<void> {
     if (this.lazyLoading) return;
@@ -350,27 +404,25 @@ export class MappingService {
   }
 
   /**
-   * Refresh the company cache
+   * Refresh the company cache (single-flight per tenant).
    */
   private async refreshCompanyCache(): Promise<void> {
     if (this.isCacheValid('companies')) return;
-    if (this.refreshCompanyPromise) return this.refreshCompanyPromise;
+    const now = Date.now();
+    const existing = this.entry.companyRefresh;
+    if (existing && now - existing.startedAt < REFRESH_DEAD_AFTER_MS) {
+      return existing.promise;
+    }
 
-    this.refreshCompanyPromise = (async () => {
+    const inFlight: InFlightRefresh = { startedAt: now, promise: Promise.resolve() };
+    inFlight.promise = (async () => {
       try {
         this.logger.info('Refreshing company cache...');
 
         // Bulk-load every company via the dedicated listAllCompanies path.
-        // http.query walks Autotask's cursor (pageDetails.nextPageUrl)
-        // internally until it hits maxRecords or runs out of pages. The
-        // previous implementation looped on `searchCompanies({ page, pageSize })`
-        // expecting offset semantics, but searchCompanies' `page` arg was
-        // silently dropped — every iteration re-fetched the same page 1.
-        // Cache ended up with the first ~200 companies after ~100 wasted
-        // API calls (see issue #101).
-        //
-        // Atomic-swap: build a fresh Map and only assign on full success,
-        // so a partial failure can't replace a good cache with a shorter one.
+        // Atomic-swap: build a fresh Map of minimal id -> companyName strings
+        // and only assign on full success, so a partial failure can't replace
+        // a good cache with a shorter one.
         const fresh = new Map<number, string>();
         const all = await this.autotaskService.listAllCompanies();
         for (const company of all) {
@@ -379,30 +431,48 @@ export class MappingService {
           }
         }
 
-        this.cache.companies = fresh;
-        this.cache.lastUpdated.companies = new Date();
-        this.logger.info(
-          `Company cache refreshed with ${this.cache.companies.size} entries`
-        );
-
+        // Only commit if this refresh is still the active one and the entry
+        // wasn't invalidated by an auth denial or clearCache() mid-flight.
+        if (this.entry.companyRefresh === inFlight && !this.entry.denied) {
+          this.cache.companies = fresh;
+          this.cache.lastUpdated.companies = new Date();
+          this.logger.info(
+            `Company cache refreshed with ${this.cache.companies.size} entries`
+          );
+        }
       } catch (error) {
+        const status = extractHttpStatus(error);
+        if (status === 401 || status === 403) {
+          this.logger.warn(`Company cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
+          this.invalidateOnAuthDenial();
+          return;
+        }
         this.logger.error('Failed to refresh company cache:', error);
         // Don't throw — keep any previously valid cache rather than wiping it.
       } finally {
-        this.refreshCompanyPromise = null;
+        if (this.entry.companyRefresh === inFlight) {
+          this.entry.companyRefresh = null;
+        }
       }
     })();
-    return this.refreshCompanyPromise;
+
+    this.entry.companyRefresh = inFlight;
+    return inFlight.promise;
   }
 
   /**
-   * Refresh resource cache safely (handle endpoint limitations)
+   * Refresh resource cache safely (single-flight per tenant; handles endpoint limitations).
    */
   private async refreshResourceCache(): Promise<void> {
     if (this.isCacheValid('resources')) return;
-    if (this.refreshResourcePromise) return this.refreshResourcePromise;
+    const now = Date.now();
+    const existing = this.entry.resourceRefresh;
+    if (existing && now - existing.startedAt < REFRESH_DEAD_AFTER_MS) {
+      return existing.promise;
+    }
 
-    this.refreshResourcePromise = (async () => {
+    const inFlight: InFlightRefresh = { startedAt: now, promise: Promise.resolve() };
+    inFlight.promise = (async () => {
       try {
         this.logger.debug('Refreshing resource cache...');
         
@@ -410,33 +480,49 @@ export class MappingService {
         // This is a known limitation - see Autotask documentation
         const resources = await this.autotaskService.searchResources({ pageSize: 0 });
         
-        this.cache.resources.clear();
-        for (const resource of resources) {
-          if (resource.id && resource.firstName && resource.lastName) {
-            const fullName = `${resource.firstName} ${resource.lastName}`.trim();
-            this.cache.resources.set(resource.id, fullName);
+        if (this.entry.resourceRefresh === inFlight && !this.entry.denied) {
+          const fresh = new Map<number, string>();
+          for (const resource of resources) {
+            if (resource.id && resource.firstName && resource.lastName) {
+              const fullName = `${resource.firstName} ${resource.lastName}`.trim();
+              fresh.set(resource.id, fullName);
+            }
           }
+          this.cache.resources = fresh;
+          this.cache.lastUpdated.resources = new Date();
+          this.logger.info(`Resource cache refreshed: ${this.cache.resources.size} resources`);
         }
-        
-        this.cache.lastUpdated.resources = new Date();
-        this.logger.info(`Resource cache refreshed: ${this.cache.resources.size} resources`);
-        
       } catch (error) {
+        const status = extractHttpStatus(error);
+        if (status === 401 || status === 403) {
+          this.logger.warn(`Resource cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
+          this.invalidateOnAuthDenial();
+          return;
+        }
+
         // Handle the common case where Resources endpoint returns 405 Method Not Allowed
-        if ((error as any)?.response?.status === 405) {
+        if (status === 405) {
           this.logger.warn('Resources endpoint not available (405 Method Not Allowed) - this is common in Autotask REST API. Resource name mapping will be disabled.');
-          this.cache.lastUpdated.resources = new Date(); // Mark as "refreshed" to prevent retry loops
+          if (this.entry.resourceRefresh === inFlight && !this.entry.denied) {
+            this.cache.lastUpdated.resources = new Date(); // Mark as "refreshed" to prevent retry loops
+          }
           return;
         }
         
         // Handle other resource endpoint errors gracefully
         this.logger.error('Failed to refresh resource cache, continuing without resource names:', error);
-        this.cache.lastUpdated.resources = new Date(); // Mark as "refreshed" to prevent retry loops
+        if (this.entry.resourceRefresh === inFlight && !this.entry.denied) {
+          this.cache.lastUpdated.resources = new Date(); // Mark as "refreshed" to prevent retry loops
+        }
       } finally {
-        this.refreshResourcePromise = null;
+        if (this.entry.resourceRefresh === inFlight) {
+          this.entry.resourceRefresh = null;
+        }
       }
     })();
-    return this.refreshResourcePromise;
+
+    this.entry.resourceRefresh = inFlight;
+    return inFlight.promise;
   }
 
   /**
@@ -447,6 +533,8 @@ export class MappingService {
     this.cache.resources.clear();
     this.cache.lastUpdated.companies = null;
     this.cache.lastUpdated.resources = null;
+    this.entry.companyRefresh = null;
+    this.entry.resourceRefresh = null;
     this.logger.info('Mapping cache cleared');
   }
 

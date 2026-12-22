@@ -887,11 +887,18 @@ export class AutotaskHttpClient {
    * to supply the Autotask-required `{op:'gte', field:'id', value:0}` sentinel
    * if they actually want to fetch everything.
    */
-  async query<T>(
+  /**
+   * Stream pages from POST /{Entity}/query, invoking `onPage` with each page's
+   * slice (already capped so total delivered items never exceed `maxRecords`).
+   * Callers that only need a projection (e.g. ID-to-name maps) can drop raw
+   * page objects immediately instead of retaining every page in memory.
+   */
+  async queryPages<T>(
     entity: string,
     filter: QueryFilter[],
-    opts: QueryOptions = {}
-  ): Promise<T[]> {
+    opts: QueryOptions = {},
+    onPage: (items: T[]) => void
+  ): Promise<number> {
     const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
     const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
     const body: Record<string, any> = {
@@ -902,13 +909,21 @@ export class AutotaskHttpClient {
       body.IncludeFields = opts.includeFields;
     }
 
-    const items: T[] = [];
+    let delivered = 0;
+    const emit = (pageItems: T[] | undefined) => {
+      if (!pageItems || pageItems.length === 0 || delivered >= totalCap) return;
+      const remaining = totalCap - delivered;
+      const slice = pageItems.length > remaining ? pageItems.slice(0, remaining) : pageItems;
+      delivered += slice.length;
+      onPage(slice);
+    };
+
     let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
-    if (resp?.items) items.push(...resp.items);
+    emit(resp?.items);
 
     while (
       resp?.pageDetails?.nextPageUrl &&
-      items.length < totalCap
+      delivered < totalCap
     ) {
       // Autotask's thread-safe pagination returns nextPageUrl as
       // `/{entity}/query/next?paging=...` and requires the SAME POST + filter
@@ -916,10 +931,22 @@ export class AutotaskHttpClient {
       // http method 'GET'"), which silently truncates large result sets (e.g.
       // the company name cache never loads past the first page).
       resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
-      if (resp?.items) items.push(...resp.items);
+      emit(resp?.items);
     }
 
-    return items.slice(0, totalCap);
+    return delivered;
+  }
+
+  async query<T>(
+    entity: string,
+    filter: QueryFilter[],
+    opts: QueryOptions = {}
+  ): Promise<T[]> {
+    const items: T[] = [];
+    await this.queryPages<T>(entity, filter, opts, (page) => {
+      items.push(...page);
+    });
+    return items;
   }
 
   /**

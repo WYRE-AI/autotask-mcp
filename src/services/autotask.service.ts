@@ -364,7 +364,23 @@ export class AutotaskService {
    */
   async listAllCompanies(maxRecords: number = 20_000): Promise<AutotaskCompany[]> {
     const http = await this.ensureClient();
-    const companies = await http.query<AutotaskCompany>('Companies', MATCH_ALL, { maxRecords });
+    const companies: AutotaskCompany[] = [];
+    // Request only id + companyName on the wire and project each page as it
+    // arrives so full company records (addresses, UDFs, etc.) are never
+    // retained across multi-page walks.
+    await http.queryPages<AutotaskCompany>(
+      'Companies',
+      MATCH_ALL,
+      { maxRecords, includeFields: ['id', 'companyName'] },
+      (page) => {
+        for (const c of page) {
+          const slim: AutotaskCompany = {};
+          if (c.id !== undefined) slim.id = c.id;
+          if (c.companyName !== undefined) slim.companyName = c.companyName;
+          companies.push(slim);
+        }
+      }
+    );
     if (companies.length === maxRecords) {
       this.logger.warn(
         `listAllCompanies: hit maxRecords cap (${maxRecords}). Some companies may be missing from downstream consumers (cache pre-warm, etc.).`
