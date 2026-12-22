@@ -3286,7 +3286,6 @@ export class AutotaskService {
   async getCompanyLocation(id: number): Promise<Record<string, unknown> | null> {
     const http = await this.ensureClient();
     const row = await http.get<Record<string, unknown>>('CompanyLocations', id);
-    // Autotask can answer an unknown ID with { item: null }, which get() returns as is.
     return row && typeof row.id === 'number' ? row : null;
   }
 

@@ -582,7 +582,6 @@ async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): 
   if (problems.length > 0) return { canCreate: false, problems, existing: [], company: null, body: null };
 
   const company = await s.getCompany(companyID);
-  // Autotask can answer an unknown ID with { item: null }, which the shared get() returns as is.
   if (!company || typeof (company as Record<string, any>).id !== 'number') {
     return { canCreate: false, problems: [`Company ${companyID} was not found.`], existing: [], company: null, body: null };
   }
