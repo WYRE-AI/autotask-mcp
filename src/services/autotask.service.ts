@@ -362,9 +362,29 @@ export class AutotaskService {
    * The hard cap of 20_000 is a tenant-size safety net — anything beyond that
    * suggests the cache pre-warm is the wrong tool. Logs a warning if hit.
    */
-  async listAllCompanies(maxRecords: number = 20_000): Promise<AutotaskCompany[]> {
+  async listAllCompanies(
+    maxRecords: number = 20_000,
+    onProgress?: () => void
+  ): Promise<AutotaskCompany[]> {
     const http = await this.ensureClient();
-    const companies = await http.query<AutotaskCompany>('Companies', MATCH_ALL, { maxRecords });
+    const companies: AutotaskCompany[] = [];
+    // Request only id + companyName on the wire and project each page as it
+    // arrives so full company records (addresses, UDFs, etc.) are never
+    // retained across multi-page walks.
+    await http.queryPages<AutotaskCompany>(
+      'Companies',
+      MATCH_ALL,
+      { maxRecords, includeFields: ['id', 'companyName'] },
+      (page) => {
+        for (const c of page) {
+          const slim: AutotaskCompany = {};
+          if (c.id !== undefined) slim.id = c.id;
+          if (c.companyName !== undefined) slim.companyName = c.companyName;
+          companies.push(slim);
+        }
+      },
+      onProgress
+    );
     if (companies.length === maxRecords) {
       this.logger.warn(
         `listAllCompanies: hit maxRecords cap (${maxRecords}). Some companies may be missing from downstream consumers (cache pre-warm, etc.).`
