@@ -2,6 +2,8 @@
 
 ### Fixed
 
+- **An unknown ID is reported as not found.** Autotask answers a by-ID read for a missing record with HTTP 200 and `{ "item": null }`. That was returned as if it were the record (`found: true`, "retrieved successfully"). By-ID reads of records and child records (notes, attachments) now report it as not found.
+
 - **A failed lookup is no longer reported as "not found".** Single-record and child-record lookups, and the child query's GET fallback, now check for an HTTP 404 status. Before, a 500 whose text mentioned "HTTP 404" was treated as a missing record.
 
 - **Recurring lines: prorated terms and $0 lines.** A contract line whose price matches the catalog rate scaled to the part of the billing period it covers (for example an 11-month first term of a yearly service) is now `priceBasis: "prorated"`, with `monthsCovered`, and its monthly price and cost are spread over those months instead of a full period, which understated it. A $0 line (a donated licence) is no longer flagged `assumed-extended`. Each line also shows `catalogUnitPrice`, the rate it was checked against. Applies to `autotask_get_contract_recurring_lines` and `autotask_get_contracts_recurring_lines`.

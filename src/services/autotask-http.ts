@@ -486,6 +486,18 @@ function assertSafeRelativePath(path: string): void {
 }
 
 /**
+ * The entity in a by-ID response, or null when there is none. Autotask answers
+ * most reads with `{ item: {...} }` (some legacy routes put the entity at top
+ * level), and an unknown ID with HTTP 200 and `{ item: null }`, not a 404.
+ */
+function unwrapItem<T>(res: unknown): T | null {
+  if (res !== null && typeof res === 'object' && 'item' in res) {
+    return ((res as { item?: T | null }).item) || null;
+  }
+  return (res as T | undefined) || null;
+}
+
+/**
  * True when Autotask answered 404. Tests the status, not the message: a 500
  * whose body mentions "HTTP 404" is a vendor failure, not a missing record.
  */
@@ -845,7 +857,7 @@ export class AutotaskHttpClient {
     try {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, false, opts?.signal);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
@@ -1043,7 +1055,7 @@ export class AutotaskHttpClient {
         'GET',
         `/${parentEntity}/${parentId}/${childEntity}/${childId}`
       );
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       if (isNotFound(err)) return null;
       throw err;
