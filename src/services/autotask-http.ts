@@ -497,6 +497,18 @@ function assertSafeRelativePath(path: string): void {
 }
 
 /**
+ * The entity in a by-ID response, or null when there is none. Autotask answers
+ * most reads with `{ item: {...} }` (some legacy routes put the entity at top
+ * level), and an unknown ID with HTTP 200 and `{ item: null }`, not a 404.
+ */
+function unwrapItem<T>(res: unknown): T | null {
+  if (res !== null && typeof res === 'object' && 'item' in res) {
+    return (res as { item?: T | null }).item || null;
+  }
+  return (res as T | undefined) || null;
+}
+
+/**
  * Minimal HTTP client for the Autotask REST API.
  *
  * All public methods:
@@ -850,7 +862,7 @@ export class AutotaskHttpClient {
     try {
       const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, opts);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) return null;
@@ -1011,7 +1023,7 @@ export class AutotaskHttpClient {
         'GET',
         `/${parentEntity}/${parentId}/${childEntity}/${childId}`
       );
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) return null;

@@ -2,6 +2,8 @@
 
 ### Fixed
 
+- **An unknown ID is reported as not found.** Autotask answers a by-ID read for a missing record with HTTP 200 and `{ "item": null }`. That was returned as if it were the record ("retrieved successfully"). By-ID reads of records and child records (notes, attachments) now report it as not found.
+
 - **Inline note images** (#316). The note-attachment tool descriptions and docs no longer claim that images pasted into a note are reachable. Autotask's REST API returns only the plain text of a Rich Text note, and pasted images get no attachment record. `autotask_search_ticket_notes` now adds `contentMayBeInlineOnly: true` to notes whose `description` is empty or whitespace-only, with no extra API calls.
 
 ### Documentation
