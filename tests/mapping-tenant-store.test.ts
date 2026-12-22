@@ -353,3 +353,171 @@ describe('single-flight in-flight deduplication and auth denial handling', () =>
     }
   });
 });
+
+describe('review follow-ups: superseded 401/403 and progress-based replacement', () => {
+  const flush = async () => {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+  };
+
+  it('ignores a late 403 from a superseded company refresh so the replacement cache survives', async () => {
+    let rejectDead!: (e: unknown) => void;
+    const deadWalk = jest.fn().mockImplementation(() => new Promise((_r, rej) => { rejectDead = rej; }));
+    const liveWalk = jest.fn().mockResolvedValue([{ id: 1, companyName: 'Fresh Winner' }]);
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    let fakeNow = 1_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      const svc1 = makeMockService({ listAllCompanies: deadWalk });
+      await MappingService.create(svc1, mockLogger, { tenantKey: 'hmac-superseded-403', warmWaitMs: 20 });
+      expect(deadWalk).toHaveBeenCalledTimes(1);
+
+      // The first walk stalls; a later request replaces it and commits.
+      fakeNow += 125_000;
+      const svc2 = makeMockService({ listAllCompanies: liveWalk });
+      const inst2 = await MappingService.create(svc2, mockLogger, { tenantKey: 'hmac-superseded-403', warmWaitMs: 200 });
+      expect(liveWalk).toHaveBeenCalledTimes(1);
+      expect(await inst2.getCompanyName(1)).toBe('Fresh Winner');
+      expect(_tenantCacheStoreSize()).toBe(1);
+
+      // The superseded walk then fails with 403: it must not purge the replacement.
+      rejectDead(Object.assign(new Error('Forbidden'), { status: 403 }));
+      await flush();
+      expect(inst2.getCacheStats().companies.count).toBe(1);
+      expect(await inst2.getCompanyName(1)).toBe('Fresh Winner');
+      expect(_tenantCacheStoreSize()).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('ignores a late 401 from a superseded resource refresh so the replacement cache survives', async () => {
+    let rejectDead!: (e: unknown) => void;
+    const deadResources = jest.fn().mockImplementation(() => new Promise((_r, rej) => { rejectDead = rej; }));
+    const liveResources = jest.fn().mockResolvedValue([{ id: 7, firstName: 'Ada', lastName: 'Lovelace' }]);
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    let fakeNow = 1_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      const svc1 = makeMockService({ searchResources: deadResources });
+      await MappingService.create(svc1, mockLogger, { tenantKey: 'hmac-superseded-res-401', warmWaitMs: 20 });
+      expect(deadResources).toHaveBeenCalledTimes(1);
+
+      fakeNow += 125_000;
+      const svc2 = makeMockService({ searchResources: liveResources });
+      const inst2 = await MappingService.create(svc2, mockLogger, { tenantKey: 'hmac-superseded-res-401', warmWaitMs: 200 });
+      expect(liveResources).toHaveBeenCalledTimes(1);
+      expect(await inst2.getResourceName(7)).toBe('Ada Lovelace');
+      const companiesBefore = inst2.getCacheStats().companies.count;
+      expect(companiesBefore).toBeGreaterThan(0);
+
+      rejectDead(Object.assign(new Error('Unauthorized'), { status: 401 }));
+      await flush();
+      expect(inst2.getCacheStats().resources.count).toBe(1);
+      expect(inst2.getCacheStats().companies.count).toBe(companiesBefore);
+      expect(await inst2.getResourceName(7)).toBe('Ada Lovelace');
+      expect(_tenantCacheStoreSize()).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('still purges and evicts when the active (non-superseded) refresh is denied with 401', async () => {
+    let rejectActive!: (e: unknown) => void;
+    const okSvc = makeMockService({
+      listAllCompanies: jest.fn().mockResolvedValue([{ id: 1, companyName: 'Cached Co' }]),
+    });
+    const warmed = new MappingService(okSvc, mockLogger, 1 /* 1ms expiry */, false, 'hmac-active-401', 200);
+    await warmed.ensureInitialized();
+    expect(warmed.getCacheStats().companies.count).toBe(1);
+
+    await new Promise((r) => setTimeout(r, 5));
+    const pendingSvc = makeMockService({
+      listAllCompanies: jest.fn().mockImplementation(() => new Promise((_r, rej) => { rejectActive = rej; })),
+      getCompany: jest.fn().mockRejectedValue(Object.assign(new Error('Unauthorized'), { status: 401 })),
+    });
+    // 1ms expiry so the cached entry is stale and a refresh actually starts.
+    const next = new MappingService(pendingSvc, mockLogger, 1, false, 'hmac-active-401', 20);
+    await next.getCompanyName(1);
+    expect(pendingSvc.listAllCompanies).toHaveBeenCalledTimes(1);
+    rejectActive(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await flush();
+    expect(next.getCacheStats().companies.count).toBe(0);
+    expect(_tenantCacheStoreSize()).toBe(0);
+  });
+
+  it('keeps a company walk older than 120s while it is still advancing through pages', async () => {
+    let progress!: () => void;
+    let resolveWalk!: (v: Array<{ id: number; companyName: string }>) => void;
+    const slowWalk = jest.fn().mockImplementation((_max?: number, onProgress?: () => void) => {
+      if (onProgress) progress = onProgress;
+      return new Promise((r) => { resolveWalk = r; });
+    });
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    let fakeNow = 1_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      const svc1 = makeMockService({ listAllCompanies: slowWalk });
+      await MappingService.create(svc1, mockLogger, { tenantKey: 'hmac-progress', warmWaitMs: 20 });
+      expect(slowWalk).toHaveBeenCalledTimes(1);
+      expect(typeof progress).toBe('function');
+
+      // Pages keep arriving: 100s in, then again 100s later (200s total age).
+      fakeNow += 100_000;
+      progress();
+      fakeNow += 100_000;
+      progress();
+      fakeNow += 100_000;
+
+      const svc2 = makeMockService();
+      await MappingService.create(svc2, mockLogger, { tenantKey: 'hmac-progress', warmWaitMs: 20 });
+      // Still progressing: no replacement walk is started.
+      expect(svc2.listAllCompanies).not.toHaveBeenCalled();
+      expect(slowWalk).toHaveBeenCalledTimes(1);
+
+      // The progressing walk finishes and commits normally.
+      resolveWalk([{ id: 1, companyName: 'Long Walk Co' }]);
+      await flush();
+      const reader = new MappingService(svc2, mockLogger, undefined, false, 'hmac-progress', 20);
+      expect(await reader.getCompanyName(1)).toBe('Long Walk Co');
+      expect(svc2.listAllCompanies).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('replaces a company walk that stops reporting page progress for 120s', async () => {
+    let progress!: () => void;
+    let resolveWalk!: (v: Array<{ id: number; companyName: string }>) => void;
+    const slowWalk = jest.fn().mockImplementation((_max?: number, onProgress?: () => void) => {
+      if (onProgress) progress = onProgress;
+      return new Promise((r) => { resolveWalk = r; });
+    });
+
+    const nowSpy = jest.spyOn(Date, 'now');
+    let fakeNow = 1_000_000;
+    nowSpy.mockImplementation(() => fakeNow);
+    try {
+      const svc1 = makeMockService({ listAllCompanies: slowWalk });
+      await MappingService.create(svc1, mockLogger, { tenantKey: 'hmac-stall', warmWaitMs: 20 });
+      fakeNow += 100_000;
+      progress();
+
+      // No further pages for >120s: stalled, so it is replaced.
+      fakeNow += 125_000;
+      const svc2 = makeMockService({ listAllCompanies: jest.fn().mockResolvedValue([{ id: 1, companyName: 'After Stall' }]) });
+      const inst2 = await MappingService.create(svc2, mockLogger, { tenantKey: 'hmac-stall', warmWaitMs: 200 });
+      expect(svc2.listAllCompanies).toHaveBeenCalledTimes(1);
+      expect(await inst2.getCompanyName(1)).toBe('After Stall');
+
+      resolveWalk([{ id: 1, companyName: 'Late Original' }]);
+      await flush();
+      expect(await inst2.getCompanyName(1)).toBe('After Stall');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+});

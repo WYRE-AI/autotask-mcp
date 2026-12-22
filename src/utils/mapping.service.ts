@@ -25,6 +25,13 @@ export interface MappingResult {
 interface InFlightRefresh {
   promise: Promise<void>;
   startedAt: number;
+  /**
+   * Last time this refresh showed progress: when it started, and (for the
+   * paginated company walk) after every page response. Replacement keys off
+   * this rather than total age, so a long walk that is still advancing
+   * through pages keeps its slot and only a stalled walk is replaced.
+   */
+  lastProgressAt: number;
 }
 
 interface TenantEntry {
@@ -48,8 +55,10 @@ const WARM_WAIT_BUDGET_MS = 2_500;
 const TENANT_CACHE_MAX_ENTRIES = 500;
 const TENANT_CACHE_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 /**
- * An in-flight refresh older than this is treated as dead and replaced so a
- * cancelled or wedged request cannot strand a tenant's refresh slot forever.
+ * An in-flight refresh that has made no progress for this long is treated as
+ * stalled and replaced so a cancelled or wedged request cannot strand a
+ * tenant's refresh slot forever. Total walk age alone never replaces a refresh
+ * that is still advancing through pages.
  */
 const REFRESH_DEAD_AFTER_MS = 120_000;
 
@@ -410,11 +419,11 @@ export class MappingService {
     if (this.isCacheValid('companies')) return;
     const now = Date.now();
     const existing = this.entry.companyRefresh;
-    if (existing && now - existing.startedAt < REFRESH_DEAD_AFTER_MS) {
+    if (existing && now - existing.lastProgressAt < REFRESH_DEAD_AFTER_MS) {
       return existing.promise;
     }
 
-    const inFlight: InFlightRefresh = { startedAt: now, promise: Promise.resolve() };
+    const inFlight: InFlightRefresh = { startedAt: now, lastProgressAt: now, promise: Promise.resolve() };
     inFlight.promise = (async () => {
       try {
         this.logger.info('Refreshing company cache...');
@@ -424,7 +433,9 @@ export class MappingService {
         // and only assign on full success, so a partial failure can't replace
         // a good cache with a shorter one.
         const fresh = new Map<number, string>();
-        const all = await this.autotaskService.listAllCompanies();
+        const all = await this.autotaskService.listAllCompanies(undefined, () => {
+          inFlight.lastProgressAt = Date.now();
+        });
         for (const company of all) {
           if (company.id != null && company.companyName) {
             fresh.set(company.id, company.companyName);
@@ -443,8 +454,15 @@ export class MappingService {
       } catch (error) {
         const status = extractHttpStatus(error);
         if (status === 401 || status === 403) {
-          this.logger.warn(`Company cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
-          this.invalidateOnAuthDenial();
+          // Only the refresh that still owns the slot may invalidate. A refresh
+          // superseded by a replacement, or detached by clearCache() or an
+          // earlier denial, must not purge a newer result. If its slot was
+          // cleared while it was still the active load, the entry's data is
+          // already dropped, so skipping keeps the fail-closed behaviour.
+          if (this.entry.companyRefresh === inFlight) {
+            this.logger.warn(`Company cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
+            this.invalidateOnAuthDenial();
+          }
           return;
         }
         this.logger.error('Failed to refresh company cache:', error);
@@ -467,11 +485,11 @@ export class MappingService {
     if (this.isCacheValid('resources')) return;
     const now = Date.now();
     const existing = this.entry.resourceRefresh;
-    if (existing && now - existing.startedAt < REFRESH_DEAD_AFTER_MS) {
+    if (existing && now - existing.lastProgressAt < REFRESH_DEAD_AFTER_MS) {
       return existing.promise;
     }
 
-    const inFlight: InFlightRefresh = { startedAt: now, promise: Promise.resolve() };
+    const inFlight: InFlightRefresh = { startedAt: now, lastProgressAt: now, promise: Promise.resolve() };
     inFlight.promise = (async () => {
       try {
         this.logger.debug('Refreshing resource cache...');
@@ -495,8 +513,12 @@ export class MappingService {
       } catch (error) {
         const status = extractHttpStatus(error);
         if (status === 401 || status === 403) {
-          this.logger.warn(`Resource cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
-          this.invalidateOnAuthDenial();
+          // Same ownership guard as the company refresh: a superseded or
+          // detached resource refresh must not purge a newer result.
+          if (this.entry.resourceRefresh === inFlight) {
+            this.logger.warn(`Resource cache refresh denied (HTTP ${status}); invalidating tenant cache.`);
+            this.invalidateOnAuthDenial();
+          }
           return;
         }
 

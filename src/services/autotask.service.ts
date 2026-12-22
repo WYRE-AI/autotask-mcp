@@ -362,7 +362,10 @@ export class AutotaskService {
    * The hard cap of 20_000 is a tenant-size safety net — anything beyond that
    * suggests the cache pre-warm is the wrong tool. Logs a warning if hit.
    */
-  async listAllCompanies(maxRecords: number = 20_000): Promise<AutotaskCompany[]> {
+  async listAllCompanies(
+    maxRecords: number = 20_000,
+    onProgress?: () => void
+  ): Promise<AutotaskCompany[]> {
     const http = await this.ensureClient();
     const companies: AutotaskCompany[] = [];
     // Request only id + companyName on the wire and project each page as it
@@ -379,7 +382,8 @@ export class AutotaskService {
           if (c.companyName !== undefined) slim.companyName = c.companyName;
           companies.push(slim);
         }
-      }
+      },
+      onProgress
     );
     if (companies.length === maxRecords) {
       this.logger.warn(

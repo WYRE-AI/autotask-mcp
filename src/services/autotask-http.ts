@@ -871,23 +871,6 @@ export class AutotaskHttpClient {
   }
 
   /**
-   * POST /{Entity}/query — handles pagination transparently via nextPageUrl.
-   *
-   * `opts.maxRecords` is the TOTAL CAP — the caller's "stop after this many
-   * rows" budget across the whole pagination walk. The PER-PAGE size sent in
-   * the request body (`MaxRecords`) is a separate concept: Autotask rejects
-   * any value outside [1, AUTOTASK_MAX_PAGE_SIZE] with
-   * HTTP 500 "maxCountOfRecordsToReturn must be between 1 and 500". The
-   * per-page size is therefore clamped to `min(maxRecords, AUTOTASK_MAX_PAGE_SIZE)`
-   * regardless of how large the caller's total cap is, and the walk keeps
-   * following `pageDetails.nextPageUrl` until exhausted or `items.length`
-   * reaches the total cap.
-   *
-   * Pass an empty filter array to request "all rows" — the caller is expected
-   * to supply the Autotask-required `{op:'gte', field:'id', value:0}` sentinel
-   * if they actually want to fetch everything.
-   */
-  /**
    * Stream pages from POST /{Entity}/query, invoking `onPage` with each page's
    * slice (already capped so total delivered items never exceed `maxRecords`).
    * Callers that only need a projection (e.g. ID-to-name maps) can drop raw
@@ -897,7 +880,8 @@ export class AutotaskHttpClient {
     entity: string,
     filter: QueryFilter[],
     opts: QueryOptions = {},
-    onPage: (items: T[]) => void
+    onPage: (items: T[]) => void,
+    onProgress?: () => void
   ): Promise<number> {
     const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
     const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
@@ -919,6 +903,7 @@ export class AutotaskHttpClient {
     };
 
     let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
+    onProgress?.();
     emit(resp?.items);
 
     while (
@@ -931,12 +916,30 @@ export class AutotaskHttpClient {
       // http method 'GET'"), which silently truncates large result sets (e.g.
       // the company name cache never loads past the first page).
       resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
+      onProgress?.();
       emit(resp?.items);
     }
 
     return delivered;
   }
 
+  /**
+   * POST /{Entity}/query — handles pagination transparently via nextPageUrl.
+   *
+   * `opts.maxRecords` is the TOTAL CAP — the caller's "stop after this many
+   * rows" budget across the whole pagination walk. The PER-PAGE size sent in
+   * the request body (`MaxRecords`) is a separate concept: Autotask rejects
+   * any value outside [1, AUTOTASK_MAX_PAGE_SIZE] with
+   * HTTP 500 "maxCountOfRecordsToReturn must be between 1 and 500". The
+   * per-page size is therefore clamped to `min(maxRecords, AUTOTASK_MAX_PAGE_SIZE)`
+   * regardless of how large the caller's total cap is, and the walk keeps
+   * following `pageDetails.nextPageUrl` until exhausted or `items.length`
+   * reaches the total cap.
+   *
+   * Pass an empty filter array to request "all rows" — the caller is expected
+   * to supply the Autotask-required `{op:'gte', field:'id', value:0}` sentinel
+   * if they actually want to fetch everything.
+   */
   async query<T>(
     entity: string,
     filter: QueryFilter[],
