@@ -51,13 +51,13 @@ function respond(status: number, body: unknown): Response {
 }
 
 /** Routes the fake Autotask API by method and path. */
-function mockAutotask(opts: { ticket?: unknown; getStatus?: number; fieldsStatus?: number } = {}): jest.SpyInstance {
+function mockAutotask(opts: { ticket?: unknown; getStatus?: number; fieldsStatus?: number; fields?: unknown } = {}): jest.SpyInstance {
   return jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
     const u = String(url);
     const method = init?.method ?? 'GET';
     if (method === 'POST' && u.endsWith('/Tickets')) return respond(200, { itemId: 12345 });
     if (u.includes('/Tickets/entityInformation/fields')) {
-      return respond(opts.fieldsStatus ?? 200, opts.fieldsStatus ? { errors: ['nope'] } : FIELDS);
+      return respond(opts.fieldsStatus ?? 200, opts.fieldsStatus ? { errors: ['nope'] } : (opts.fields ?? FIELDS));
     }
     if (method === 'GET' && /\/Tickets\/12345$/.test(u)) {
       if (opts.getStatus) return respond(opts.getStatus, { errors: ['boom'] });
@@ -160,6 +160,28 @@ describe('autotask_create_ticket read-back', () => {
     expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in queue 8, status #1');
     expect(body.data).toBe(12345);
     expect(body.ticket.error).toBe('labels: HTTP 500');
+  });
+
+  test('a label that is not text never turns the created ticket into an error', async () => {
+    // JSON can carry an object that throws when it is put into a string.
+    const bad = { toString: null, valueOf: null };
+    mockAutotask({ ticket, fields: { fields: [
+      { name: 'queueID', isPickList: true, picklistValues: [{ value: 8, label: bad, isActive: true }] },
+      { name: 'status', isPickList: true, picklistValues: [{ value: 1, label: 42, isActive: true }] },
+    ] } });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+    const result = await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 });
+    expect(result.isError).toBeFalsy();
+    const body = parse(result);
+    expect(body.data).toBe(12345);
+    expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in queue 8, status #1');
+  });
+
+  test('a ticket moved out of the default queue is reported in the queue it was read in', async () => {
+    mockAutotask({ ticket });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false, false, { defaultQueueId: 99 });
+    const body = parse(await handler.callTool('autotask_create_ticket', { ...args }));
+    expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in Service Desk, status New');
   });
 });
 
@@ -350,6 +372,14 @@ describe('createdTicketMessage', () => {
   test('without the flag an unresolved queue label is shown by ID', () => {
     expect(createdTicketMessage({ ...read, queue: 'queue 8', status: '#1' }))
       .toBe('Created ticket T20260101.0001 (ID 12345) in queue 8, status #1');
+  });
+
+  test('a ticket read back in another queue is not called the default queue', () => {
+    expect(createdTicketMessage({ ...read, queueID: 9, queue: 'Alerts' }, { defaultQueueUsed: true, defaultQueueId: 8 }))
+      .toBe('Created ticket T20260101.0001 (ID 12345) in Alerts, status New');
+    // Label unavailable: the observed ID is shown, not the configured one.
+    expect(createdTicketMessage({ ...read, queueID: 9, queue: 'queue 9' }, { defaultQueueUsed: true, defaultQueueId: 8 }))
+      .toBe('Created ticket T20260101.0001 (ID 12345) in queue 9, status New');
   });
 
   test('with the flag and no read-back it names the default queue ID', () => {

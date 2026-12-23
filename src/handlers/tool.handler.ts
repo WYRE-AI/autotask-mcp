@@ -216,7 +216,8 @@ export function queueIdFallback(queueID: number): string {
  * The title is tenant free text (email-to-ticket, workflow rules), so it stays
  * in the structured `ticket` field and is never put into this sentence.
  * `defaultQueueUsed` says the server's default queue was applied because the
- * call had no queueID.
+ * call had no queueID. A queue read back as a different one (a workflow rule
+ * moved the ticket) is named as read, and is not called the default.
  */
 export function createdTicketMessage(
   created: CreatedTicketSummary,
@@ -228,7 +229,9 @@ export function createdTicketMessage(
     // A queue still shown by ID (the label lookup failed or timed out) is not a label.
     const queueLabelResolved = !!created.queue &&
       !(created.queueID !== undefined && created.queue === queueIdFallback(created.queueID));
-    const where = defaultQueueUsed
+    const movedFromDefault = created.queueID !== undefined && defaultQueueId !== undefined &&
+      created.queueID !== defaultQueueId;
+    const where = defaultQueueUsed && !movedFromDefault
       ? (queueLabelResolved ? ` in ${created.queue} (default queue)` : ` in ${defaultQueueNote}`)
       : (created.queue ? ` in ${created.queue}` : '');
     return `Created ticket ${created.ticketNumber} (ID ${created.id})${where}` +
@@ -560,10 +563,14 @@ export class AutotaskToolHandler {
       this.logger.warn(`Created ticket ${id}: picklist labels could not be refreshed${failedStatus !== undefined ? ` (HTTP ${failedStatus})` : ''}; using the saved copy`);
       out.error = `labels may be out of date${failedStatus !== undefined ? `: HTTP ${failedStatus}` : ''}`;
     }
-    const label = (fieldName: string, value: number): string | undefined =>
-      fields
+    // The label comes from the vendor unchecked. Only text is used: anything else
+    // could fail when the message is built, after the ticket was created.
+    const label = (fieldName: string, value: number): string | undefined => {
+      const found: unknown = fields
         .find(f => f.name === fieldName)
         ?.picklistValues?.find(v => String(v.value) === String(value))?.label;
+      return typeof found === 'string' ? found : undefined;
+    };
     const queueLabel = queueID !== undefined ? label('queueID', queueID) : undefined;
     if (queueLabel) out.queue = queueLabel;
     const statusLabel = statusID !== undefined ? label('status', statusID) : undefined;
