@@ -370,11 +370,14 @@ export class PicklistCache {
   /**
    * The answer to a failed load, and what it records when `mayWrite`.
    *
-   * An entry that is no longer expired was stored by a concurrent load (own
-   * loads aren't in `loading`, so one can run beside a shared load), so it is
-   * left alone. Otherwise an authorization denial (401/403) drops the entry
-   * and its fallback, so credentials Autotask now refuses stop being served
-   * what they loaded before; any other failure backs off and serves the last
+   * An authorization denial (401/403) drops the entry and its fallback, so
+   * credentials Autotask now refuses stop being served what they loaded
+   * before. That includes a fresh entry a concurrent load stored while this
+   * one ran: the refusal is the later answer, and the cost is one reload. A
+   * load that was replaced as dead (`mayWrite` false) leaves it alone.
+   * For any other failure, an entry that is no longer expired was stored by a
+   * concurrent load (own loads aren't in `loading`, so one can run beside a
+   * shared load) and is left alone. Otherwise the failure backs off and serves the last
    * good copy. If the entry already has a later retry deadline, keep it and
    * report the failure associated with that deadline.
    */
@@ -386,8 +389,11 @@ export class PicklistCache {
     denialsAtStart?: number
   ): FieldsLookup {
     const entry = this.cache.get(key);
-    if (entry && Date.now() - entry.loadedAt < PICKLIST_TTL_MS) return { fields: entry.fields, unavailable: failure };
-    if (failure.status === 401 || failure.status === 403) {
+    const denied = failure.status === 401 || failure.status === 403;
+    if (entry && Date.now() - entry.loadedAt < PICKLIST_TTL_MS && !(denied && mayWrite)) {
+      return { fields: entry.fields, unavailable: failure };
+    }
+    if (denied) {
       const record = this.denialCounts.get(key) ?? { count: 0, pending: 0 };
       record.count += 1;
       this.denialCounts.set(key, record);
@@ -470,12 +476,9 @@ export class PicklistCache {
   }
 
   /**
-   * Cache a loaded field list. Every entity has fields, so an empty list is an
-   * empty or malformed vendor response: never cache it, so the next call
-   * retries and a last good copy is not replaced.
+   * Cache a loaded field list. Never empty: loadFields reports that as a failure.
    */
   private store(key: string, fields: FieldInfo[]): void {
-    if (fields.length === 0) return;
     this.cache.delete(key);
     this.cache.set(key, { fields, loadedAt: Date.now() });
     while (this.cache.size > this.maxEntries) {
@@ -561,6 +564,13 @@ export class PicklistCache {
         ? await this.getFieldInfoFn(entityType, { signal })
         : await this.getFieldInfoFn(entityType);
       this.logger.debug(`Loaded ${fields.length} fields for ${entityType}`);
+      if (fields.length === 0) {
+        // Every entity has fields, so this is an empty or malformed vendor
+        // response. Treated as a failed load: it backs off, is never cached,
+        // and does not replace a last good copy.
+        this.logger.warn(`Field info for ${entityType} came back empty`);
+        return { fields, unavailable: {} };
+      }
       return { fields };
     } catch (error) {
       if (signal?.aborted) throw error;

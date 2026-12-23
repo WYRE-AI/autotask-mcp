@@ -220,7 +220,7 @@ describe('autotask_create_ticket read-back vendor failures', () => {
     expect(body.ticket.error).toBe('not found on read-back');
   });
 
-  test('empty field info is reported and not cached; the next create gets its labels', async () => {
+  test('empty field info is reported and not cached; a create after the backoff gets its labels', async () => {
     let fieldInfo: unknown = {};
     jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
       const u = String(url);
@@ -235,6 +235,9 @@ describe('autotask_create_ticket read-back vendor failures', () => {
     expect(first.ticket).toMatchObject({ ticketNumber: 'T20260101.0001', queueID: 8, statusID: 1, error: 'labels could not be read' });
 
     fieldInfo = FIELDS;
+    // Past the 30 s backoff after a failed load.
+    const later = Date.now() + 31_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => later);
     const second = parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
     expect(second.ticket).toMatchObject({ queue: 'Service Desk', status: 'New' });
     expect(second.ticket.error).toBeUndefined();
@@ -380,6 +383,11 @@ describe('createdTicketMessage', () => {
     // Label unavailable: the observed ID is shown, not the configured one.
     expect(createdTicketMessage({ ...read, queueID: 9, queue: 'queue 9' }, { defaultQueueUsed: true, defaultQueueId: 8 }))
       .toBe('Created ticket T20260101.0001 (ID 12345) in queue 9, status New');
+  });
+
+  test('a moved ticket is named in the queue read back even without its number', () => {
+    expect(createdTicketMessage({ id: 12345, queueID: 9, queue: 'queue 9' }, { defaultQueueUsed: true, defaultQueueId: 8 }))
+      .toBe('Created ticket with ID 12345 in queue 9; the ticket number could not be read back');
   });
 
   test('with the flag and no read-back it names the default queue ID', () => {

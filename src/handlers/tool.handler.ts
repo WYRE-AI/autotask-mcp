@@ -225,19 +225,20 @@ export function createdTicketMessage(
 ): string {
   const { defaultQueueUsed = false, defaultQueueId } = opts;
   const defaultQueueNote = `the default queue${defaultQueueId !== undefined ? ` (queueID ${defaultQueueId})` : ''}`;
+  const movedFromDefault = created.queueID !== undefined && defaultQueueId !== undefined &&
+    created.queueID !== defaultQueueId;
   if (created.ticketNumber) {
     // A queue still shown by ID (the label lookup failed or timed out) is not a label.
     const queueLabelResolved = !!created.queue &&
       !(created.queueID !== undefined && created.queue === queueIdFallback(created.queueID));
-    const movedFromDefault = created.queueID !== undefined && defaultQueueId !== undefined &&
-      created.queueID !== defaultQueueId;
     const where = defaultQueueUsed && !movedFromDefault
       ? (queueLabelResolved ? ` in ${created.queue} (default queue)` : ` in ${defaultQueueNote}`)
       : (created.queue ? ` in ${created.queue}` : '');
     return `Created ticket ${created.ticketNumber} (ID ${created.id})${where}` +
       `${created.status ? `, status ${created.status}` : ''}`;
   }
-  return `Created ticket with ID ${created.id}${defaultQueueUsed ? ` in ${defaultQueueNote}` : ''}; ` +
+  const queueNote = movedFromDefault && created.queue ? created.queue : defaultQueueNote;
+  return `Created ticket with ID ${created.id}${defaultQueueUsed ? ` in ${queueNote}` : ''}; ` +
     `the ticket number could not be read back${created.error ? ` (${created.error})` : ''}`;
 }
 

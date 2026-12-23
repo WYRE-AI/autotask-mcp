@@ -22,15 +22,39 @@ function abortable(signal?: AbortSignal): Promise<FieldInfo[]> {
 }
 
 describe('PicklistCache empty results', () => {
-  it.each([['unsignalled', false], ['signalled', true]])('does not cache an empty %s load', async (_name, signalled) => {
+  const START = 1_000_000;
+  const TTL_MS = 30 * 60 * 1000;
+  const BACKOFF_MS = 30 * 1000;
+  let now: jest.SpyInstance;
+  beforeEach(() => {
+    now = jest.spyOn(Date, 'now').mockReturnValue(START);
+  });
+  afterEach(() => now.mockRestore());
+
+  it.each([['unsignalled', false], ['signalled', true]])('an empty %s load backs off, then reloads', async (_name, signalled) => {
     const fn = jest.fn(async (): Promise<FieldInfo[]> => []);
     const cache = new PicklistCache(logger as any, fn);
     const opts = signalled ? { signal: new AbortController().signal } : undefined;
 
-    await expect(cache.getFields('Tickets', opts)).resolves.toEqual([]);
+    await expect(cache.lookupFields('Tickets', opts)).resolves.toEqual({ fields: [], unavailable: {} });
     fn.mockImplementation(async () => FIELDS);
-    await expect(cache.getFields('Tickets', opts)).resolves.toEqual(FIELDS);
-    await expect(cache.getFields('Tickets', opts)).resolves.toEqual(FIELDS);
+    await expect(cache.lookupFields('Tickets', opts)).resolves.toEqual({ fields: [], unavailable: {} });
+    expect(fn).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(START + BACKOFF_MS + 1);
+    await expect(cache.lookupFields('Tickets', opts)).resolves.toEqual({ fields: FIELDS });
+    await expect(cache.lookupFields('Tickets', opts)).resolves.toEqual({ fields: FIELDS });
+    expect(fn).toHaveBeenCalledTimes(2);
+  });
+
+  it('an empty refresh serves the last good copy and backs off', async () => {
+    const fn = jest.fn(async (): Promise<FieldInfo[]> => FIELDS);
+    const cache = new PicklistCache(logger as any, fn);
+    await cache.lookupFields('Tickets');
+    now.mockReturnValue(START + TTL_MS + 1);
+    fn.mockImplementation(async () => []);
+    await expect(cache.lookupFields('Tickets')).resolves.toEqual({ fields: FIELDS, unavailable: {} });
+    await expect(cache.lookupFields('Tickets')).resolves.toEqual({ fields: FIELDS, unavailable: {} });
     expect(fn).toHaveBeenCalledTimes(2);
   });
 });
@@ -140,6 +164,28 @@ describe('PicklistCache own-load failure', () => {
     failOwn(Object.assign(new Error('HTTP 503'), { status: 503 }));
     await expect(own).resolves.toEqual({ fields: FIELDS, unavailable: { status: 503 } });
     await expect(cache.lookupFields('Companies')).resolves.toEqual({ fields: FIELDS });
+  });
+});
+
+describe('PicklistCache overlapping denial', () => {
+  it.each([401, 403])('HTTP %i drops a copy another load stored while the denied load ran', async (status) => {
+    let failOwn!: (e: Error) => void;
+    const fn = jest.fn((_e: string, opts?: { signal?: AbortSignal }) =>
+      opts?.signal
+        ? new Promise<FieldInfo[]>((_resolve, reject) => {
+            failOwn = reject;
+          })
+        : Promise.resolve(FIELDS)
+    );
+    const cache = new PicklistCache(logger as any, fn);
+    const own = cache.lookupFields('Tickets', { signal: new AbortController().signal });
+    await expect(cache.lookupFields('Tickets')).resolves.toEqual({ fields: FIELDS });
+    failOwn(Object.assign(new Error('denied'), { status }));
+    await expect(own).resolves.toEqual({ fields: [], unavailable: { status } });
+    // Not served as fresh: the next lookup asks Autotask again.
+    fn.mockImplementation(() => Promise.reject(Object.assign(new Error('denied'), { status })));
+    await expect(new PicklistCache(logger as any, fn).lookupFields('Tickets')).resolves.toEqual({ fields: [], unavailable: { status } });
+    await expect(cache.lookupFields('Tickets')).resolves.toEqual({ fields: [], unavailable: { status } });
   });
 });
 
