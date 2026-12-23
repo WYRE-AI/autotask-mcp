@@ -219,6 +219,44 @@ describe('autotask_create_ticket read-back vendor failures', () => {
   });
 });
 
+describe('autotask_create_ticket read-back with an expired label cache', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  test('a failed refresh keeps the saved labels and reports the failure, until a refresh succeeds', async () => {
+    let fieldsStatus = 200;
+    jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
+      const u = String(url);
+      if ((init?.method ?? 'GET') === 'POST' && u.endsWith('/Tickets')) return respond(200, { itemId: 12345 });
+      if (u.includes('/Tickets/entityInformation/fields')) {
+        return fieldsStatus === 200 ? respond(200, FIELDS) : respond(fieldsStatus, { errors: ['vendor failure'] });
+      }
+      return respond(200, { item: ticket });
+    });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+    const create = async () => parse(await handler.callTool('autotask_create_ticket', { ...args, queueID: 8 }));
+    const start = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+
+    expect((await create()).ticket.error).toBeUndefined();
+
+    // Past the 30-minute lifetime, the refresh fails; then again inside the retry backoff.
+    fieldsStatus = 500;
+    for (const offset of [31 * 60_000, 31 * 60_000 + 1_000]) {
+      clock.mockReturnValue(start + offset);
+      const body = await create();
+      expect(body.data).toBe(12345);
+      expect(body.message).toBe('Created ticket T20260101.0001 (ID 12345) in Service Desk, status New');
+      expect(body.ticket).toMatchObject({ queue: 'Service Desk', status: 'New', error: 'labels may be out of date: HTTP 500' });
+    }
+
+    fieldsStatus = 200;
+    clock.mockReturnValue(start + 33 * 60_000);
+    const recovered = await create();
+    expect(recovered.ticket).toMatchObject({ queue: 'Service Desk', status: 'New' });
+    expect(recovered.ticket.error).toBeUndefined();
+  });
+});
+
 describe('autotask_create_ticket read-back deadline', () => {
   afterEach(() => jest.useRealTimers());
 

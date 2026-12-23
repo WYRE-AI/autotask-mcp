@@ -4,7 +4,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
 import { AutotaskRateLimitError, ZoneDE1RefusedError, type AutotaskRequestOptions } from '../services/autotask-http.js';
-import { type FieldInfo, FieldsUnavailable, PicklistCache, PicklistValue } from '../services/picklist.cache.js';
+import { type FieldsLookup, FieldsUnavailable, PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
 import { MappingService } from '../utils/mapping.service.js';
@@ -534,23 +534,31 @@ export class AutotaskToolHandler {
     if (queueID === undefined && statusID === undefined) return out;
     // One cancellable field-info lookup labels both queue and status. Inactive
     // values are included so an existing ticket still gets its label.
-    let fields: FieldInfo[];
+    let lookup: FieldsLookup;
     try {
-      fields = await this.picklistCache.getFields('Tickets', { signal });
+      lookup = await this.picklistCache.lookupFields('Tickets', { signal });
     } catch (error) {
-      // Labels stay as the IDs. A deadline abort is reported by
-      // describeCreatedTicket; a vendor failure is recorded here with its status.
+      // Only an abort rejects; describeCreatedTicket reports the deadline.
       if (signal.aborted) return out;
       const status = vendorStatus(error);
       this.logger.warn(`Created ticket ${id}: picklist labels could not be read${status !== undefined ? ` (HTTP ${status})` : ''}`);
       out.error = status !== undefined ? `labels: HTTP ${status}` : 'labels could not be read';
       return out;
     }
+    const { fields, unavailable } = lookup;
+    const failedStatus = unavailable?.status;
     if (fields.length === 0) {
-      // HTTP 200 with an empty or malformed body. Labels stay as the IDs.
-      this.logger.warn(`Created ticket ${id}: field info came back empty, so picklist labels could not be read`);
-      out.error = 'labels could not be read';
+      // The lookup failed with nothing saved, or was HTTP 200 with an empty or
+      // malformed body. Labels stay as the IDs.
+      this.logger.warn(`Created ticket ${id}: picklist labels could not be read${failedStatus !== undefined ? ` (HTTP ${failedStatus})` : ''}`);
+      out.error = failedStatus !== undefined ? `labels: HTTP ${failedStatus}` : 'labels could not be read';
       return out;
+    }
+    if (unavailable) {
+      // The saved copy expired and could not be refreshed. Its labels are still
+      // used, but the caller is told they may be out of date.
+      this.logger.warn(`Created ticket ${id}: picklist labels could not be refreshed${failedStatus !== undefined ? ` (HTTP ${failedStatus})` : ''}; using the saved copy`);
+      out.error = `labels may be out of date${failedStatus !== undefined ? `: HTTP ${failedStatus}` : ''}`;
     }
     const label = (fieldName: string, value: number): string | undefined =>
       fields
