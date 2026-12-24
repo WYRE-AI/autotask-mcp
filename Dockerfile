@@ -56,6 +56,9 @@ RUN addgroup -g 1001 -S autotask && \
 # Set working directory
 WORKDIR /app
 
+# Apache-2.0 asks that anyone who gets the image also gets the licence.
+COPY LICENSE ./
+
 # Copy package files and built application from builder stage. package.json
 # comes from the builder so it carries the VERSION patch applied above (not
 # the stale on-disk version from the build context).
@@ -112,18 +115,18 @@ ARG COMMIT_SHA="unknown"
 ARG BUILD_DATE="unknown"
 
 # Labels for metadata
-LABEL maintainer="engineering@wyre.ai"
+LABEL maintainer="Cititec Pty Ltd"
 LABEL version="${VERSION}"
 LABEL description="Autotask MCP Server - Model Context Protocol server for Kaseya Autotask PSA"
 LABEL org.opencontainers.image.title="autotask-mcp"
-LABEL org.opencontainers.image.description="Model Context Protocol server for Kaseya Autotask PSA integration"
+LABEL org.opencontainers.image.description="Model Context Protocol server for Kaseya Autotask PSA integration (Cititec fork of WYRE-AI/autotask-mcp)"
 LABEL org.opencontainers.image.version="${VERSION}"
 LABEL org.opencontainers.image.created="${BUILD_DATE}"
 LABEL org.opencontainers.image.revision="${COMMIT_SHA}"
 LABEL org.opencontainers.image.source="https://github.com/Cititec-Pty-Ltd/autotask-mcp"
 LABEL org.opencontainers.image.documentation="https://github.com/Cititec-Pty-Ltd/autotask-mcp/blob/main/README.md"
 LABEL org.opencontainers.image.url="https://github.com/Cititec-Pty-Ltd/autotask-mcp/pkgs/container/autotask-mcp"
-LABEL org.opencontainers.image.vendor="Wyre Technology"
+LABEL org.opencontainers.image.vendor="Cititec Pty Ltd"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 # MCP Registry ownership annotation (must match `name` in server.json)

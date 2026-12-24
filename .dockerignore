@@ -49,7 +49,6 @@ plans
 # README and documentation
 README.md
 CHANGELOG.md
-LICENSE
 *.md
 
 # Configuration files that aren't needed in container
