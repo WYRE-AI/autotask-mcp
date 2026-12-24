@@ -550,7 +550,11 @@ export class AutotaskService {
   // Tickets
   // =====================================================
 
-  async getTicket(id: number, fullDetails: boolean = false, opts?: AutotaskRequestOptions): Promise<AutotaskTicket | null> {
+  async getTicket(
+    id: number,
+    fullDetails: boolean = false,
+    opts?: AutotaskRequestOptions & { signal?: AbortSignal }
+  ): Promise<AutotaskTicket | null> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting ticket with ID: ${id}, fullDetails: ${fullDetails}`);
