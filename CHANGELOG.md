@@ -2,6 +2,8 @@
 
 ### Fixed
 
+- **The ticket card shows a note as added only when it was added.** The card showed the note after any answer from `autotask_create_ticket_note`, including an error or a gateway reply that only queued it for approval. It now keeps the typed text and says whether approval was requested, the change must be confirmed in the chat, nothing was sent, or the outcome is unknown.
+
 - **An unknown ID is reported as not found.** Autotask answers a by-ID read for a missing record with HTTP 200 and `{ "item": null }`. That was returned as if it were the record (`found: true`, "retrieved successfully"). By-ID reads of records and child records (notes, attachments) now report it as not found.
 
 - **A failed lookup is no longer reported as "not found".** Single-record and child-record lookups, and the child query's GET fallback, now check for an HTTP 404 status. Before, a 500 whose text mentioned "HTTP 404" was treated as a missing record.
