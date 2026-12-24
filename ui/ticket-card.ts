@@ -18,6 +18,7 @@
  * card can render in any operator's brand.
  */
 import { App } from "@modelcontextprotocol/ext-apps";
+import { writeOutcome, type WriteOutcome } from "../src/utils/write-outcome.js";
 
 interface Brand {
   name?: string;
@@ -239,16 +240,20 @@ function render(t: TicketCard): void {
     input.placeholder = "Add an internal note to this ticket…";
     const btn = el("button", "btn", "Add note") as HTMLButtonElement;
     btn.id = "note-btn";
+    const status = el("div", "addnote__status");
+    status.setAttribute("role", "status");
 
     const submit = async () => {
       const description = input.value.trim();
-      if (!description || !current?.noteDefaults) return;
+      if (!description || !current?.noteDefaults || btn.disabled) return;
       btn.disabled = true;
       btn.textContent = "Adding…";
+      status.textContent = "";
+      let outcome: WriteOutcome = "unknown";
       try {
         // The server resolved tenant-safe (internal-visibility) picklist
         // defaults into noteDefaults; the card never guesses IDs itself.
-        await app.callServerTool({
+        const result = await app.callServerTool({
           name: "autotask_create_ticket_note",
           arguments: {
             ticketId: current.id,
@@ -257,21 +262,39 @@ function render(t: TicketCard): void {
             publish: current.noteDefaults.publish,
           },
         });
-        // The note tool returns the created note ID, not the ticket — append
-        // optimistically and re-render.
-        // Newest first, like the notes the server sends.
+        outcome = writeOutcome(result);
+      } catch {
+        /* no reply: the outcome stays unknown */
+      }
+      if (outcome === "done") {
+        // The note tool returns the created note ID, not the ticket — add the
+        // note here and re-render. Newest first, like the notes the server sends.
         current.notes = [{ description, createdAt: new Date().toISOString() }, ...current.notes];
         render(current);
-      } catch {
-        btn.disabled = false;
-        btn.textContent = "Add note";
+        return;
       }
+      // The typed text stays in the box in every other case.
+      if (outcome === "pending") {
+        // The button stays off: another click would ask for a second approval.
+        input.readOnly = true;
+        btn.textContent = "Approval requested";
+        status.textContent = "The note is not on the ticket until an administrator approves it.";
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = "Add note";
+      status.textContent =
+        outcome === "needs_confirmation"
+          ? "Not added. This change has to be confirmed in the chat: ask Claude to add the note."
+          : outcome === "not_done"
+            ? "Not added. Nothing was sent to Autotask."
+            : "Could not confirm the note was added. Check the ticket in Autotask before trying again.";
     };
     btn.addEventListener("click", submit);
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") submit();
     });
-    notesSection.append(el("div", "addnote", input, btn));
+    notesSection.append(el("div", "addnote", input, btn), status);
   }
 
   const body = el(
