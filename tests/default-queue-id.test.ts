@@ -234,12 +234,15 @@ describe('autotask_create_ticket with a default queue', () => {
       defaultQueueId: 12345,
     });
 
-    await handler.callTool('autotask_update_ticket', { ticketId: 505, title: 'Renamed' });
+    const result = await handler.callTool('autotask_update_ticket', { ticketId: 505, title: 'Renamed' });
 
     const bodies = fetchMock.mock.calls
       .map(([, init]) => (init as RequestInit)?.body)
       .filter((b): b is string => typeof b === 'string');
-    expect(bodies.some(b => JSON.parse(b).queueID === 12345)).toBe(false);
+    // The update must really be sent, or "no queueID" proves nothing.
+    expect(result.isError).toBeFalsy();
+    expect(bodies.some(b => JSON.parse(b).title === 'Renamed')).toBe(true);
+    expect(bodies.every(b => !('queueID' in JSON.parse(b)))).toBe(true);
   });
 });
 
