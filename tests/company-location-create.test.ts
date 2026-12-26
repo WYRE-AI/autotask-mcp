@@ -69,8 +69,8 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-const COMPANY = { id: 619, companyName: 'CAGROUP PTY LTD', countryID: 13 };
-const ARGS = { companyID: 619, name: '  Geelong   Office ', address1: '1 Example St', city: 'Geelong', state: 'VIC', postalCode: '3220' };
+const COMPANY = { id: 1001, companyName: 'Example Pty Ltd', countryID: 13 };
+const ARGS = { companyID: 1001, name: '  Sampletown   Office ', address1: '1 Example St', city: 'Sampletown', state: 'VIC', postalCode: '3220' };
 
 function withDefault(spy: jest.SpyInstance): jest.SpyInstance {
   // Any later lookup (the handler's name enrichment) gets an empty result.
@@ -101,26 +101,26 @@ describe('autotask_create_company_location', () => {
     const result = await handler().callTool('autotask_create_company_location', ARGS);
     expect(result.isError).toBeFalsy();
     expect(entityRoutes(fetchMock)).toEqual(expect.arrayContaining([
-      `GET ${BASE}/Companies/619`,
+      `GET ${BASE}/Companies/1001`,
       `POST ${BASE}/CompanyLocations/query`,
-      `POST ${BASE}/Companies/619/Locations`,
+      `POST ${BASE}/Companies/1001/Locations`,
     ]));
-    const createIdx = routes(fetchMock).indexOf(`POST ${BASE}/Companies/619/Locations`);
+    const createIdx = routes(fetchMock).indexOf(`POST ${BASE}/Companies/1001/Locations`);
     expect(body(fetchMock, createIdx)).toEqual({
-      name: 'Geelong Office', isActive: true, isPrimary: false, address1: '1 Example St', city: 'Geelong',
-      state: 'VIC', postalCode: '3220', countryID: 13, companyID: 619,
+      name: 'Sampletown Office', isActive: true, isPrimary: false, address1: '1 Example St', city: 'Sampletown',
+      state: 'VIC', postalCode: '3220', countryID: 13, companyID: 1001,
     });
-    expect(JSON.stringify(parse(result))).toMatch(/Created location 77 \\"Geelong Office\\" at CAGROUP PTY LTD \(619\)/);
+    expect(JSON.stringify(parse(result))).toMatch(/Created location 77 \\"Sampletown Office\\" at Example Pty Ltd \(1001\)/);
   });
 
   test('does not create when the company already has a location with that name (any case)', async () => {
     const fetchMock = withDefault(mockFetch(
       okResponse({ item: COMPANY }),
-      okResponse({ items: [{ id: 5, name: 'geelong office', isActive: false }] }),
+      okResponse({ items: [{ id: 5, name: 'sampletown office', isActive: false }] }),
     ));
     const result = await handler().callTool('autotask_create_company_location', ARGS);
-    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/619/Locations`);
-    expect(JSON.stringify(parse(result))).toMatch(/Location 5 \\"geelong office\\" \(inactive\) already exists/);
+    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/1001/Locations`);
+    expect(JSON.stringify(parse(result))).toMatch(/Location 5 \\"sampletown office\\" \(inactive\) already exists/);
   });
 
   test('refuses when the company has more locations than the check can read', async () => {
@@ -131,7 +131,7 @@ describe('autotask_create_company_location', () => {
     ));
     const result = await handler().callTool('autotask_create_company_location', ARGS);
     expect(result.isError).toBe(true);
-    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/619/Locations`);
+    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/1001/Locations`);
     expect(result.content[0].text).toMatch(/more than 5000 locations/);
   });
 
@@ -139,8 +139,8 @@ describe('autotask_create_company_location', () => {
     const fetchMock = withDefault(mockFetch(okResponse({ item: null })));
     const result = await handler().callTool('autotask_create_company_location', ARGS);
     expect(result.isError).toBe(true);
-    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/619/Locations`);
-    expect(result.content[0].text).toMatch(/Company 619 was not found/);
+    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/1001/Locations`);
+    expect(result.content[0].text).toMatch(/Company 1001 was not found/);
   });
 
   test('refuses bad arguments before any call', async () => {
@@ -159,9 +159,9 @@ describe('autotask_check_company_location', () => {
       okResponse({ item: COMPANY }),
       okResponse({ items: [] }),
     ));
-    const result = await handler().callTool('autotask_check_company_location', { ...ARGS, countryID: 99, isPrimary: true });
+    const result = await handler().callTool('autotask_check_company_location', { ...ARGS, countryID: 99, isPrimary: true, phone: '03 5550 0000' });
     expect(result.isError).toBeFalsy();
-    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/619/Locations`);
+    expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/1001/Locations`);
     const out = JSON.stringify(parse(result));
     expect(out).toMatch(/"canCreate":true/);
     expect(out).toMatch(/"countryID":99/);
@@ -169,14 +169,79 @@ describe('autotask_check_company_location', () => {
   });
 });
 
+describe('a primary location needs a phone number', () => {
+  const PRIMARY = { id: 502, companyID: 1001, name: 'Head Office', city: 'Sampletown', state: '', phone: '', isActive: true, isPrimary: true };
+  const NEEDS = /needs a phone number/;
+
+  test('create and its check refuse a primary location without one, before anything is sent', async () => {
+    for (const phone of [undefined, '  ']) {
+      const fetchMock = withDefault(mockFetch(okResponse({ item: COMPANY }), okResponse({ items: [] })));
+      const result = await handler().callTool('autotask_create_company_location', { ...ARGS, isPrimary: true, phone });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(NEEDS);
+      expect(routes(fetchMock)).not.toContain(`POST ${BASE}/Companies/1001/Locations`);
+      jest.restoreAllMocks();
+    }
+    withDefault(mockFetch(okResponse({ item: COMPANY }), okResponse({ items: [] })));
+    const check = JSON.stringify(parse(await handler().callTool('autotask_check_company_location', { ...ARGS, isPrimary: true })));
+    expect(check).toMatch(/"canCreate":false/);
+    expect(check).toMatch(NEEDS);
+  });
+
+  test('update refuses when the location would be primary with no phone, before the PATCH', async () => {
+    const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+      [PRIMARY, { state: 'VIC' }], // already primary, no phone on record
+      [{ ...PRIMARY, isPrimary: false }, { isPrimary: true }], // made primary
+      [{ ...PRIMARY, phone: '03 5550 0000' }, { phone: '' }], // phone removed
+    ];
+    for (const [loc, change] of cases) {
+      const fetchMock = withDefault(mockFetch(okResponse({ item: loc })));
+      const result = await handler().callTool('autotask_update_company_location', { id: 502, ...change });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toMatch(NEEDS);
+      expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('update goes ahead when the phone is given or the location stops being primary', async () => {
+    for (const change of [{ state: 'VIC', phone: '03 5550 0000' }, { isPrimary: false }]) {
+      const fetchMock = withDefault(mockFetch(okResponse({ item: PRIMARY }), okResponse({ itemId: 502 })));
+      const result = await handler().callTool('autotask_update_company_location', { id: 502, ...change });
+      expect(result.isError).toBeFalsy();
+      expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(true);
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('autotask_check_company_location_update says canUpdate, takes the same arguments and never writes', async () => {
+    let fetchMock = withDefault(mockFetch(okResponse({ item: PRIMARY })));
+    const no = await handler().callTool('autotask_check_company_location_update', { id: 502, state: 'VIC' });
+    expect(no.isError).toBeFalsy();
+    expect(JSON.stringify(parse(no))).toMatch(/"canUpdate":false/);
+    expect(JSON.stringify(parse(no))).toMatch(NEEDS);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    jest.restoreAllMocks();
+    fetchMock = withDefault(mockFetch(okResponse({ item: PRIMARY })));
+    const yes = JSON.stringify(parse(await handler().callTool('autotask_check_company_location_update', { id: 502, phone: '03 5550 0000' })));
+    expect(yes).toMatch(/"canUpdate":true/);
+    expect(yes).toMatch(/"field":"phone"/);
+    expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
+    const def = (n: string) => TOOL_DEFINITIONS.find(t => t.name === n);
+    expect(def('autotask_check_company_location_update')?.annotations?.readOnlyHint).toBe(true);
+    expect(def('autotask_check_company_location_update')?.inputSchema).toEqual(def('autotask_update_company_location')?.inputSchema);
+    expect(TOOL_CATEGORIES.companies.tools).toContain('autotask_check_company_location_update');
+  });
+});
+
 describe('autotask_update_company_location', () => {
-  const LOC = { id: 502, companyID: 619, name: 'CAG - Malaga (WA)', city: 'Malaga', state: '', isActive: true };
+  const LOC = { id: 502, companyID: 1001, name: 'Example - Depot (WA)', city: 'Exampleville', state: '', isActive: true };
 
   test('reads the location, then patches only the changed field under its company', async () => {
     const fetchMock = withDefault(mockFetch(okResponse({ item: LOC }), okResponse({ itemId: 502 })));
-    const result = await handler().callTool('autotask_update_company_location', { id: 502, state: ' WA ', city: 'Malaga' });
+    const result = await handler().callTool('autotask_update_company_location', { id: 502, state: ' WA ', city: 'Exampleville' });
     expect(result.isError).toBeFalsy();
-    const idx = routes(fetchMock).indexOf(`PATCH ${BASE}/Companies/619/Locations`);
+    const idx = routes(fetchMock).indexOf(`PATCH ${BASE}/Companies/1001/Locations`);
     expect(idx).toBeGreaterThan(-1);
     expect(body(fetchMock, idx)).toEqual({ id: 502, state: 'WA' });
     expect(JSON.stringify(parse(result))).toMatch(/state \\"\\" -> \\"WA\\"/);
@@ -198,7 +263,7 @@ describe('autotask_update_company_location', () => {
     const result = await handler().callTool('autotask_update_company_location', { id: 502, name: 'perth' });
     expect(result.isError).toBe(true);
     expect(routes(fetchMock).some(r => r.startsWith('PATCH'))).toBe(false);
-    expect(result.content[0].text).toMatch(/Location 503 .*Perth.* at company 619 already has that name/);
+    expect(result.content[0].text).toMatch(/Location 503 .*Perth.* at company 1001 already has that name/);
   });
 
   test('refuses a rename when the company has more locations than the check can read', async () => {
@@ -222,7 +287,7 @@ describe('autotask_update_company_location', () => {
     withDefault(mockFetch(okResponse({ item: LOC })));
     const ok = await handler().callTool('autotask_get_company_location', { id: 502 });
     expect(ok.isError).toBeFalsy();
-    expect(JSON.stringify(parse(ok))).toMatch(/CAG - Malaga/);
+    expect(JSON.stringify(parse(ok))).toMatch(/Example - Depot/);
     jest.restoreAllMocks();
     withDefault(mockFetch(okResponse({ item: null })));
     const missing = await handler().callTool('autotask_get_company_location', { id: 999 });

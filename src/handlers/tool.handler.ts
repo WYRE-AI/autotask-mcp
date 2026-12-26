@@ -560,6 +560,12 @@ const LOCATION_TEXT_FIELDS = ['address1', 'address2', 'city', 'state', 'postalCo
 
 const locationKey = (v: unknown): string => (typeof v === 'string' ? v.trim().replace(/\s+/g, ' ').toLowerCase() : '');
 
+/** Autotask answers a create or update that leaves a primary location without a phone number with HTTP 500. */
+const PRIMARY_NEEDS_PHONE = "Autotask needs a phone number on a company's primary location: give phone as well.";
+
+const primaryWithoutPhone = (l: Record<string, unknown>): boolean =>
+  l.isPrimary === true && (typeof l.phone !== 'string' || l.phone.trim() === '');
+
 /**
  * What autotask_create_company_location would send, shared with autotask_check_company_location so
  * the check refuses exactly what the create would. Bad arguments, an unknown company and a location
@@ -614,6 +620,7 @@ async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): 
   for (const f of LOCATION_TEXT_FIELDS) {
     if (typeof a[f] === 'string' && a[f].trim() !== '') body[f] = a[f].trim();
   }
+  if (primaryWithoutPhone(body)) problems.push(PRIMARY_NEEDS_PHONE);
   // Without a countryID the location takes the company's country, as the Autotask UI does.
   const companyCountry = (company as Record<string, any>).countryID;
   if (a.countryID !== undefined) body.countryID = a.countryID;
@@ -624,7 +631,9 @@ async function planCompanyLocation(s: AutotaskService, a: Record<string, any>): 
 /**
  * What autotask_update_company_location would change: the location (looked up by ID, which gives its
  * company), each given field's old and new value, and a duplicate-name check when the name changes.
- * Fields given with their current value are left out; nothing left to change is a problem.
+ * Fields given with their current value are left out; nothing left to change is a problem, and so is a
+ * result that is the primary location with no phone number.
+ * Shared by autotask_check_company_location_update, so the check refuses exactly what the update would.
  */
 async function planCompanyLocationUpdate(s: AutotaskService, a: Record<string, any>): Promise<{
   problems: string[]; location: Record<string, unknown> | null; changes: Record<string, unknown>;
@@ -664,6 +673,7 @@ async function planCompanyLocationUpdate(s: AutotaskService, a: Record<string, a
     if (!same(location[f], v)) { changes[f] = v; diff.push({ field: f, from: location[f] ?? null, to: v }); }
   }
   if (diff.length === 0) problems.push(`Nothing to change: location ${id} already has these values.`);
+  if (diff.length > 0 && primaryWithoutPhone({ ...location, ...changes })) problems.push(PRIMARY_NEEDS_PHONE);
   if (typeof changes.name === 'string') {
     const companyID = location.companyID as number;
     const all = await s.listCompanyLocations(companyID);
@@ -3141,6 +3151,21 @@ export class AutotaskToolHandler {
         const loc = await s.getCompanyLocation(id);
         if (!loc) throw new Error(`Location ${id} was not found.`);
         return { result: loc, message: `Location ${id} "${loc.name}" (company ${loc.companyID})` };
+      }],
+      ['autotask_check_company_location_update', async (a) => {
+        // Read-only. Problems come back as canUpdate false (an approval guard reads it).
+        const plan = await planCompanyLocationUpdate(s, a);
+        const canUpdate = plan.problems.length === 0 && plan.location !== null;
+        const loc = plan.location;
+        return {
+          result: {
+            canUpdate, problems: plan.problems, changes: plan.diff,
+            location: loc && { id: loc.id, name: loc.name, companyID: loc.companyID, isPrimary: loc.isPrimary },
+          },
+          message: canUpdate
+            ? 'autotask_update_company_location would make these changes. Nothing was changed.'
+            : `autotask_update_company_location would not make this change: ${plan.problems.join(' ')}`,
+        };
       }],
       ['autotask_update_company_location', async (a) => {
         let plan: Awaited<ReturnType<typeof planCompanyLocationUpdate>>;

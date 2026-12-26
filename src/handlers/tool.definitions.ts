@@ -149,8 +149,23 @@ const COMPANY_LOCATION_PROPERTIES = {
   alternatePhone1: { type: 'string', description: 'Alternate phone number' },
   fax: { type: 'string' },
   description: { type: 'string', description: 'Notes about the location' },
-  isPrimary: { type: 'boolean', description: 'Make this the company' + "'s" + ' primary location (default false). Autotask then stops treating the current primary as primary.' },
+  isPrimary: { type: 'boolean', description: 'Make this the company' + "'s" + ' primary location (default false). A primary location needs a phone number. Autotask then stops treating the current primary as primary.' },
 } as const;
+
+/** autotask_update_company_location's input, shared with autotask_check_company_location_update (same arguments). */
+const COMPANY_LOCATION_UPDATE_SCHEMA = {
+  type: 'object' as const,
+  properties: (() => {
+    const { companyID: _c, ...rest } = COMPANY_LOCATION_PROPERTIES;
+    void _c;
+    return {
+      id: { type: 'number', description: 'Location ID (CompanyLocations id)' },
+      ...rest,
+      isActive: { type: 'boolean', description: 'false makes the location inactive' },
+    };
+  })(),
+  required: ['id'],
+};
 
 const PRODUCT_CREATE_PROPERTIES = {
   name: { type: 'string', description: 'Product name, as it shows in Autotask (for example "FUJIFILM Apeos C2450 S")' },
@@ -2643,25 +2658,22 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     inputSchema: { type: 'object', properties: { id: { type: 'number', description: 'Location ID (CompanyLocations id)' } }, required: ['id'] },
   },
   {
+    name: 'autotask_check_company_location_update',
+    description:
+      'Read-only. Checks a location change exactly as autotask_update_company_location would (same arguments), without ' +
+      'making it: canUpdate, the problems that would stop it (nothing to change, a name already used, a primary location ' +
+      'with no phone number), and each changed field\'s old and new value. Changes nothing.',
+    annotations: { readOnlyHint: true },
+    inputSchema: COMPANY_LOCATION_UPDATE_SCHEMA,
+  },
+  {
     name: 'autotask_update_company_location',
     description:
       'Update a company location (site address) by its location ID: only the fields given are changed, and fields ' +
       'given with their current value are left alone. A new name must not clash with another location at the same ' +
-      'company. Find location IDs with autotask_query_entity on CompanyLocations or autotask_check_company_location.',
+      'company, and a primary location must have a phone number. Find location IDs with autotask_query_entity on CompanyLocations or autotask_check_company_location.',
     annotations: { title: 'Update company location', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    inputSchema: {
-      type: 'object',
-      properties: (() => {
-        const { companyID: _c, ...rest } = COMPANY_LOCATION_PROPERTIES;
-        void _c;
-        return {
-          id: { type: 'number', description: 'Location ID (CompanyLocations id)' },
-          ...rest,
-          isActive: { type: 'boolean', description: 'false makes the location inactive' },
-        };
-      })(),
-      required: ['id'],
-    },
+    inputSchema: COMPANY_LOCATION_UPDATE_SCHEMA,
   },
   {
     name: 'autotask_check_product',
@@ -4126,7 +4138,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   companies: {
     description: 'Search, create, and update companies; add company locations',
-    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location', 'autotask_update_company_location', 'autotask_get_company_location']
+    tools: ['autotask_search_companies', 'autotask_get_company', 'autotask_create_company', 'autotask_update_company', 'autotask_get_company_site_configuration', 'autotask_update_company_site_configuration', 'autotask_check_company_location', 'autotask_create_company_location', 'autotask_check_company_location_update', 'autotask_update_company_location', 'autotask_get_company_location']
   },
   contacts: {
     description: 'Search and create contacts',

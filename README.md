@@ -512,7 +512,8 @@ The server provides 128 tools for interacting with Autotask:
 - `autotask_get_product` / `autotask_search_products` - Read products
 - `autotask_check_company_location` - Read-only: whether `autotask_create_company_location` would create a location, any location at that company with the same name, and the body it would send
 - `autotask_create_company_location` - Create a location (site address) for a company; returns the existing one instead when the name is taken
-- `autotask_update_company_location` - Change fields on a company location (only those given); refuses a no-op or a name another location at the company already has
+- `autotask_check_company_location_update` - Read-only: whether `autotask_update_company_location` would make a change (same arguments), the problems that would stop it, and each old and new value
+- `autotask_update_company_location` - Change fields on a company location (only those given); refuses a no-op, a name another location at the company already has, or a primary location left without a phone number
 - `autotask_check_product` - Read-only: whether `autotask_create_product` would create a product, any existing product with the same name or the same manufacturer and model, and the body it would send
 - `autotask_create_product` - Create a product with its manufacturer and manufacturer product name, copying billing settings from `templateProductId` (or a given `productBillingCodeID`). If one with the same name, or the same manufacturer and model, exists (any case, even inactive), nothing is created and it is returned. Documentation tools that sync from Autotask take a configuration item's manufacturer and model from its product.
 
