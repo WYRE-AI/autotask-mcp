@@ -189,6 +189,43 @@ describe('autotask_create_company_note tool', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  test.each(['startDateTime', 'endDateTime'])('rejects a parseable but non-ISO %s and makes no request', async (field) => {
+    const fetchMock = mockFetch();
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+    const result = await handler.callTool('autotask_create_company_note', { ...base, [field]: 'Thu, 01 Jan 1970 00:00:00 GMT' });
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(new RegExp(field + ' must be an ISO 8601'));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test.each(['2026-02-30T10:00:00Z', '2026-13-01T10:00:00Z', '2026-11-30T24:00:00Z', '2026-11-30'])(
+    'rejects the invalid ISO-shaped date-time %s and makes no request',
+    async (value) => {
+      const fetchMock = mockFetch();
+      const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+      const result = await handler.callTool('autotask_create_company_note', { ...base, startDateTime: value });
+
+      expect(result.isError).toBe(true);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each(['2026-11-30T14:00:00Z', '2026-11-30T14:00:00.123Z', '2026-11-30T09:00:00-05:00', '2026-11-30T14:00', '2028-02-29T00:00:00Z'])(
+    'accepts the ISO 8601 date-time %s',
+    async (value) => {
+      const fetchMock = mockFetch();
+      const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger, false);
+
+      const result = await handler.callTool('autotask_create_company_note', { ...base, startDateTime: value });
+
+      expect(result.isError).toBeFalsy();
+      expect(sent(fetchMock)[0]!.body.startDateTime).toBe(value);
+    },
+  );
+
   test('schema requires actionType and assignedResourceID and exposes the times', () => {
     const def = TOOL_DEFINITIONS.find(t => t.name === 'autotask_create_company_note')!;
     const schema = def.inputSchema as { required: string[]; properties: Record<string, { type: string; description: string }> };

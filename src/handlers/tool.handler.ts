@@ -223,6 +223,24 @@ export interface McpToolResult {
   _meta?: Record<string, unknown>;
 }
 
+/** Strict ISO 8601 date-time: YYYY-MM-DDTHH:MM[:SS[.sss]] with optional Z or +/-HH:MM offset, and a real calendar date. */
+function isIso8601DateTime(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
+  if (!m) return false;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  if (month! < 1 || month! > 12 || hour! > 23 || minute! > 59 || second > 59) return false;
+  const leap = (year! % 4 === 0 && year! % 100 !== 0) || year! % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month! - 1]!;
+  if (day! < 1 || day! > daysInMonth) return false;
+  if (m[7] && m[7] !== 'Z') {
+    const [oh, om] = m[7].slice(1).split(':').map(Number);
+    if (oh! > 23 || om! > 59) return false;
+  }
+  return true;
+}
+
 export class AutotaskToolHandler {
   protected autotaskService: AutotaskService;
   protected logger: Logger;
@@ -1740,7 +1758,7 @@ export class AutotaskToolHandler {
           throw new Error('assignedResourceID is required — the resource (user) the note is assigned to. Use autotask_search_resources to find the ID.');
         }
         for (const field of ['startDateTime', 'endDateTime'] as const) {
-          if (a[field] !== undefined && a[field] !== null && Number.isNaN(Date.parse(a[field]))) {
+          if (a[field] !== undefined && a[field] !== null && !isIso8601DateTime(a[field])) {
             throw new Error(`${field} must be an ISO 8601 date-time (e.g. 2026-11-30T14:00:00Z)`);
           }
         }
