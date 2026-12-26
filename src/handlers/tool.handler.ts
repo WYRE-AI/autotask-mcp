@@ -7,6 +7,7 @@ import { AutotaskRateLimitError } from '../services/autotask-http.js';
 import { PicklistCache, type FieldInfo, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
+import { assertNoHiddenValues, hideSecretFields } from '../utils/secret-fields.js';
 import { MappingService } from '../utils/mapping.service.js';
 import { mapWithConcurrency } from '../utils/concurrency.js';
 import { TOOL_DEFINITIONS, TOOL_CATEGORIES, CHECKLIST_LIBRARY_MAX_ITEMS, ADD_ATTACHMENTS_MAX_FILES, ADD_ATTACHMENTS_MAX_TOTAL_BYTES } from './tool.definitions.js';
@@ -3442,7 +3443,12 @@ export class AutotaskToolHandler {
       const handler = this.getDispatchTable().get(name);
       if (!handler) throw new Error(`Unknown tool: ${name}`);
 
-      const { result, message, extra } = await handler(args);
+      assertNoHiddenValues(args);
+      const outcome = await handler(args);
+      const { message } = outcome;
+      // Passwords and keys kept in Autotask fields are hidden here, once, for every tool.
+      const result = hideSecretFields(outcome.result);
+      const extra = hideSecretFields(outcome.extra);
 
       // Check for empty/not-found results and return explicit error to prevent hallucination
       const notFoundMsg = this.buildNotFoundMessage(name, args, result);
