@@ -4,7 +4,8 @@
  * Autotask user-defined fields (UDFs) are free-form, and RMM integrations fill them with things such as a device's
  * local admin password, a BitLocker recovery key or a Windows product key. A read tool must not hand those to every
  * caller, so a UDF whose name says it holds one is returned as "[hidden]": the caller can still see that it is set.
- * Empty values stay empty.
+ * So is a numbered field the RMM fills with one ("User-defined field 9"), and any UDF whose value has the shape of a
+ * BitLocker recovery key or a Windows product key, whatever its name. Empty values stay empty.
  */
 
 export const HIDDEN = '[hidden]';
@@ -13,11 +14,28 @@ export const HIDDEN = '[hidden]';
 const SECRET_UDF_NAME =
   /pass\s*-?(?:word|wd|phrase|code)|\bpwd\b|secret|credential|\btoken\b|\bpin\b|bitlocker|\bdsrm\b|\b(?:recovery|windows|office|product|licen[cs]e|activation|api|access|private|encryption|wi-?fi|wpa2?|shared)[\s_-]*keys?\b/i;
 
+/** Names that match the pattern above but hold a status, not a secret. */
+const NOT_SECRET_UDF_NAME = /^\s*credential guard\s*$/i;
+
+/**
+ * Datto RMM copies its numbered UDFs to "User-defined field N". These numbers hold keys and passwords; the Datto MCP
+ * server hides the same ones (DATTO_HIDDEN_UDFS).
+ */
+const SECRET_NUMBERED_UDF = /^\s*user-defined field (?:3|4|7|9|22|28)\s*$/i;
+
+/** A BitLocker recovery key (8 groups of 6 digits) or a Windows or Office product key (5 groups of 5), anywhere in the text. */
+const SECRET_UDF_VALUE = /(?<!\d)\d{6}(?:-\d{6}){7}(?!\d)|(?<![A-Z0-9])[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}(?![A-Z0-9])/i;
+
 /** Properties of any Autotask record that hold a secret (example: the webhook entities' `secretKey`). */
 const SECRET_PROPERTY = /^(?:secretKey|password)$/i;
 
 export function isSecretUdfName(name: unknown): boolean {
-  return typeof name === 'string' && SECRET_UDF_NAME.test(name.replace(/_/g, ' '));
+  if (typeof name !== 'string' || NOT_SECRET_UDF_NAME.test(name)) return false;
+  return SECRET_NUMBERED_UDF.test(name) || SECRET_UDF_NAME.test(name.replace(/_/g, ' '));
+}
+
+export function isSecretUdfValue(value: unknown): boolean {
+  return typeof value === 'string' && SECRET_UDF_VALUE.test(value);
 }
 
 const hasValue = (v: unknown): boolean => v !== undefined && v !== null && String(v).trim() !== '';
@@ -45,7 +63,9 @@ function walk(value: unknown, inUdfs: boolean): unknown {
   if (!value || typeof value !== 'object' || value instanceof Date) return value;
 
   const record = value as Record<string, unknown>;
-  if (inUdfs && isSecretUdfName(record.name) && hasValue(record.value)) return { ...record, value: HIDDEN };
+  if (inUdfs && ((isSecretUdfName(record.name) && hasValue(record.value)) || isSecretUdfValue(record.value))) {
+    return { ...record, value: HIDDEN };
+  }
   let copy: Record<string, unknown> | undefined;
   for (const [key, child] of Object.entries(record)) {
     const next = SECRET_PROPERTY.test(key) && typeof child === 'string' && hasValue(child)

@@ -1,5 +1,5 @@
 import { AutotaskToolHandler } from '../src/handlers/tool.handler';
-import { assertNoHiddenValues, HIDDEN, hideSecretFields, isSecretUdfName } from '../src/utils/secret-fields';
+import { assertNoHiddenValues, HIDDEN, hideSecretFields, isSecretUdfName, isSecretUdfValue } from '../src/utils/secret-fields';
 
 const logger: any = { debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn() };
 
@@ -7,15 +7,44 @@ describe('isSecretUdfName', () => {
   it.each([
     '1Password Local Admin', 'Password Local Admin', 'DC DSRM Password', 'BitLocker Key', 'Bios Windows Key', 'Windows Key',
     'Office Key', 'Licence Key', 'License keys', 'API_Key', 'Wi-Fi Key', 'Passphrase', 'PIN', 'Client Secret', 'admin pwd',
+    'Stored credentials', 'User-defined field 3', 'User-defined field 4', 'User-defined field 7', 'User-defined field 9',
+    'User-defined field 22', 'User-defined field 28',
   ])('hides %s', name => expect(isSecretUdfName(name)).toBe(true));
 
   it.each([
     'Serial Number UDF', 'Key Contact', 'Machine Name', 'Shipping address', 'Spinning disk', 'WIndows 11', 'Username',
     'WG: Monitor Feature-Key Expiration', 'Security', 'Compass ID', 'Is Reboot Required', undefined, 7,
+    'Credential Guard', 'User-defined field 1', 'User-defined field 2', 'User-defined field 29', 'User-defined field 30',
   ])('shows %s', name => expect(isSecretUdfName(name)).toBe(false));
 });
 
+// Made-up values with the shape of real keys.
+const RECOVERY_KEY = Array(8).fill('111111').join('-');
+const PRODUCT_KEY = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE';
+
+describe('isSecretUdfValue', () => {
+  it.each([RECOVERY_KEY, PRODUCT_KEY, `Valid OEM Key: Win 10 (${PRODUCT_KEY})`, `${PRODUCT_KEY} (Windows)`, `C: ${RECOVERY_KEY}`])(
+    'hides %s', v => expect(isSecretUdfValue(v)).toBe(true));
+
+  it.each([
+    '00000000-1111-2222-3333-444444444444', '00:00:5e:00:53:01', '2026-01-01T00:00:00.000Z', '111111-222222-333333',
+    'AAAAA-BBBBB-CCCCC', 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEEE', 'SERIAL01', '', null, undefined, 123456,
+  ])('shows %s', v => expect(isSecretUdfValue(v)).toBe(false));
+});
+
 describe('hideSecretFields', () => {
+  it('hides a key kept in a field whose name does not say so', () => {
+    const out = hideSecretFields({
+      userDefinedFields: [
+        { name: 'Screen Connect', value: RECOVERY_KEY },
+        { name: 'User-defined field 9', value: 'example-only' },
+        { name: 'User-defined field 7', value: null },
+        { name: 'Credential Guard', value: 'Running' },
+      ],
+    });
+    expect(out.userDefinedFields.map(u => u.value)).toEqual([HIDDEN, HIDDEN, null, 'Running']);
+  });
+
   const device = () => ({
     id: 1,
     referenceTitle: 'PC-1',

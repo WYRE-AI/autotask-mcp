@@ -2,6 +2,8 @@
 
 ### Security
 
+- **Keys kept in general-purpose custom fields are hidden too.** A BitLocker recovery key or Windows product key in a field such as "User-defined field 9" was still returned, because only the field's name was checked. The numbered fields that Datto RMM fills with keys (3, 4, 7, 9, 22 and 28) are now hidden, and so is any custom field whose value has the shape of one of those keys. "Credential Guard" holds a status and is shown.
+
 - **Passwords and keys in custom fields are hidden.** Reads returned every user-defined field in full, including a device's local admin password, BitLocker key or Windows product key. A field whose name says it holds a password, key or other secret now shows `[hidden]` in every tool, and so do the `secretKey` and `password` properties of any record. Empty fields stay empty. An update that would save `[hidden]` over the real value is refused.
 
 ### Fixed
