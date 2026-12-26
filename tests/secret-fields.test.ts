@@ -60,6 +60,8 @@ describe('assertNoHiddenValues', () => {
     expect(() => assertNoHiddenValues(udf(HIDDEN))).toThrow(/Nothing was sent: Password Local Admin/);
     expect(() => assertNoHiddenValues({ updates: [udf(HIDDEN)] })).toThrow(/Nothing was sent/);
     expect(() => assertNoHiddenValues(udf('new value'))).not.toThrow();
+    expect(() => assertNoHiddenValues({ body: { id: 1, secretKey: HIDDEN } })).toThrow(/Nothing was sent: secretKey/);
+    expect(() => assertNoHiddenValues({ body: { id: 1, password: 'new value' } })).not.toThrow();
     expect(() => assertNoHiddenValues({ description: 'the field shows [hidden]' })).not.toThrow();
   });
 });

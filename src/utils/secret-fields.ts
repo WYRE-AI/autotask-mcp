@@ -60,13 +60,18 @@ function walk(value: unknown, inUdfs: boolean): unknown {
 }
 
 /**
- * Refuse a write that carries "[hidden]" as a UDF value: it was read from a hidden field, and saving it would replace
+ * Refuse a write that carries "[hidden]" as a UDF value or a secret property: it was read from a hidden field, and saving it would replace
  * the real password or key.
  */
 export function assertNoHiddenValues(args: unknown): void {
   if (Array.isArray(args)) return args.forEach(assertNoHiddenValues);
   if (!args || typeof args !== 'object') return;
   for (const [key, child] of Object.entries(args)) {
+    if (SECRET_PROPERTY.test(key) && typeof child === 'string' && child.trim() === HIDDEN) {
+      throw new Error(
+        `Nothing was sent: ${key} would be saved as "${HIDDEN}", replacing the real value. Leave it out, or give its real new value.`
+      );
+    }
     if (key === 'userDefinedFields' && Array.isArray(child)) {
       const hidden = child.filter(u => u && typeof u.value === 'string' && u.value.trim() === HIDDEN).map(u => String(u.name));
       if (hidden.length > 0) {
