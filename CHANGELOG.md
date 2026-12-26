@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Security
+
+- **Passwords and keys in custom fields are hidden.** Reads returned every user-defined field in full, including a device's local admin password, BitLocker key or Windows product key. A field whose name says it holds a password, key or other secret now shows `[hidden]` in every tool, and so do the `secretKey` and `password` properties of any record. Empty fields stay empty. An update that would save `[hidden]` over the real value is refused.
+
 ### Fixed
 
 - **The ticket card shows a note as added only when it was added.** The card showed the note after any answer from `autotask_create_ticket_note`, including an error or a gateway reply that only queued it for approval. It now keeps the typed text and says whether approval was requested, the change must be confirmed in the chat, nothing was sent, or the outcome is unknown.
