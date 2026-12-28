@@ -230,9 +230,23 @@ describe('autotask_update_task review follow-ups', () => {
     const result = await handler().callTool('autotask_update_task', { taskId: TASK, assignedResourceRoleName: 'Engineer' });
 
     expect(result.isError).toBeFalsy();
-    expect(find(calls, 'PATCH', `/Projects/${PROJECT}/Tasks`)!.body).toEqual({
-      id: TASK, assignedResourceID: TECH, assignedResourceRoleID: 502,
+    const body = find(calls, 'PATCH', `/Projects/${PROJECT}/Tasks`)!.body;
+    expect(body).toEqual({ id: TASK, assignedResourceRoleID: 502 });
+    expect(body).not.toHaveProperty('assignedResourceID');
+  });
+
+  test('a role ID alone does not write back the assignee that was read', async () => {
+    const { calls } = mockAutotask({
+      [`/Tasks/${TASK}`]: () => ({ item: { id: TASK, projectID: PROJECT, assignedResourceID: TECH, assignedResourceRoleID: 501 } }),
+      [`/Projects/${PROJECT}/Tasks`]: () => ({ itemId: TASK }),
     });
+
+    const result = await handler().callTool('autotask_update_task', { taskId: TASK, assignedResourceRoleID: 502 });
+
+    expect(result.isError).toBeFalsy();
+    const body = find(calls, 'PATCH', `/Projects/${PROJECT}/Tasks`)!.body;
+    expect(body).toEqual({ id: TASK, assignedResourceRoleID: 502 });
+    expect(body).not.toHaveProperty('assignedResourceID');
   });
 
   test('a role for an unassigned task is an error and nothing is patched', async () => {

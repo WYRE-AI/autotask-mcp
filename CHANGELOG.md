@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- **`autotask_update_task`, task phase and role on create, and a nullable ticket SLA** ([WYREAI-576](https://linear.app/wyre-ai/issue/WYREAI-576)). `autotask_create_task` accepts `phaseID` and an assigned resource role (`assignedResourceRoleID` or `assignedResourceRoleName`, or the resource's only active role). New `autotask_update_task` updates status, assignee and role, dates, phase, title, description, and estimated hours; `projectID` is read from the task when omitted. A role-only update resolves the role from the current assignee and does not send that assignee back, so a concurrent reassignment is not overwritten. `autotask_update_ticket` accepts `serviceLevelAgreementID: null` to clear the SLA.
+
 ### Fixed
 
 - **Deduplicate per-tenant `MappingService` cache warm-ups and trim company pagination payload** ([WYREAI-2357](https://linear.app/wyre-ai/issue/WYREAI-2357)). In gateway mode each request constructs a new `MappingService`; previously, in-flight company/resource refresh promises were instance-scoped rather than tenant-scoped, so concurrent requests arriving during a multi-page company walk (>2.5 s) each spawned duplicate background `listAllCompanies()` paginations and drove V8 heap OOMs. `MappingService` now coalesces in-flight company and resource refreshes per credential-HMAC tenant entry (with a 120 s dead-load replacement timeout and 401/403 cache invalidation/eviction), and `listAllCompanies()` requests `IncludeFields: ['id', 'companyName']` and projects each page as it arrives instead of retaining full raw company objects across all pages.

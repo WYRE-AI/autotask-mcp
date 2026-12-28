@@ -1736,7 +1736,13 @@ export class AutotaskToolHandler {
             if (typeof task.assignedResourceID !== 'number') {
               throw new Error(`Task ${taskId} has no assigned resource; pass assignedResourceID with the role`);
             }
-            payload.assignedResourceID = task.assignedResourceID;
+            // Resolve a role name against the assignee we read, but do not
+            // copy that assignee into the PATCH. Autotask PATCH updates only
+            // the fields in the body, so omitting assignedResourceID leaves
+            // whoever is assigned now, including a concurrent reassignment.
+            if (roleName !== undefined && payload.assignedResourceRoleID == null) {
+              payload.assignedResourceRoleID = await s.resolveRoleForResource(task.assignedResourceID, roleName);
+            }
           }
         }
         await this.fillAssignedResourceRole(payload, roleName);
