@@ -390,6 +390,10 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         title: {
           type: 'string',
           
+        },
+        isActive: {
+          type: 'boolean',
+          description: 'Whether the contact is active. Defaults to true.'
         }
       },
       required: ['companyID', 'firstName', 'lastName']
@@ -612,7 +616,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         },
         dueDateTime: {
           type: 'string',
-          description: 'Due date and time in ISO 8601 format (e.g. 2026-03-15T17:00:00Z). Autotask REQUIRES this on every new ticket unless the ticket category (or the API user\'s default category) supplies a default due date and time — without it the API answers "dueDateTime is required".'
+          description: 'Due date and time in ISO 8601 format with an offset or Z (e.g. 2026-03-15T17:00:00+11:00). Must be after the current time: a past due date marks the new ticket overdue, so the server refuses it. Work out the date from the current time, not a fixed hour: outside business hours use the next business day (for work already completed, use the current time). Autotask REQUIRES this on every new ticket unless the ticket category (or the API user\'s default category) supplies a default due date and time — without it the API answers "dueDateTime is required".'
         },
         ticketCategory: {
           type: 'number',
@@ -729,12 +733,49 @@ export const TOOL_DEFINITIONS: McpTool[] = [
           type: 'number',
           description: 'Sub issue type ID (picklist). Must be valid for the selected issueType. Use autotask_get_field_info (entityType "Tickets", fieldName "subIssueType") to discover valid values.'
         },
+        queueID: {
+          type: 'number',
+          description: 'Queue ID to route the ticket to. Use autotask_list_queues to discover valid IDs.'
+        },
+        ticketCategory: {
+          type: 'number',
+          description: 'Ticket category ID (picklist). Use autotask_get_field_info with entityType "Tickets" and fieldName "ticketCategory" to discover valid values.'
+        },
+        ticketType: {
+          type: 'number',
+          description: 'Ticket type ID (picklist, e.g. Service Request, Incident, Problem, Change).'
+        },
+        source: {
+          type: 'number',
+          description: 'Ticket source ID (picklist, e.g. Phone, Email, Portal). Use autotask_get_field_info (entityType "Tickets", fieldName "source") to discover valid values.'
+        },
         serviceLevelAgreementID: {
           type: ['number', 'null'],
           description: 'Service Level Agreement (SLA) ID to apply to the ticket, or null to remove the SLA. While a ticket has an SLA, Autotask recomputes its due date from the SLA, so a dueDateTime you set can spring back; clearing the SLA (null) stops due dates from being recomputed.'
         }
       },
       required: ['ticketId']
+    }
+  },
+
+  {
+    name: 'autotask_revert_ticket_update',
+    description: "Undo a ticket update using a change receipt. Reads the current ticket fields and refuses to write if they differ from the receipt's expected values. The check and the write are not atomic, so a change made between them can be overwritten. Assignment resource and role must be restored together.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ticketId: { type: 'number', description: 'The ID of the ticket to restore' },
+        receiptId: { type: 'string', description: 'The change receipt ID, if available' },
+        restore: { type: 'object', description: 'Ticket field values to restore' },
+        expect: { type: 'object', description: 'Expected current values of the same ticket fields' }
+      },
+      required: ['ticketId', 'restore', 'expect']
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: true
     }
   },
 
@@ -1232,7 +1273,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   },
   {
     name: 'autotask_search_ticket_notes',
-    description: 'Search for notes on a specific ticket. Iterating across many tickets trips Autotask\'s per-integration API threshold — scope the parent list first.',
+    description: 'Search for notes on a specific ticket. `description` is the plain-text version of the note: Autotask\'s REST API does not return Rich Text or inline (pasted) images. A note whose `description` is empty or whitespace-only is returned with `contentMayBeInlineOnly: true`, meaning its content may be inline images that are only visible in the Autotask UI; do not treat it as "no data". Iterating across many tickets trips Autotask\'s per-integration API threshold — scope the parent list first.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1507,18 +1548,30 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         },
         title: {
           type: 'string',
-          description: 'Note title'
+          description: 'Note title (sent as the CompanyNotes `name` field, max 128 characters)'
         },
         description: {
           type: 'string',
-          description: 'Note content'
+          description: 'Note content (sent as the CompanyNotes `note` field)'
         },
         actionType: {
           type: 'number',
-          description: 'Action type for the note'
+          description: 'Action type picklist ID. Tenant-specific — use autotask_get_field_info with entityType "CompanyNotes" and fieldName "actionType" to discover valid IDs.'
+        },
+        assignedResourceID: {
+          type: 'number',
+          description: 'Resource (user) the note is assigned to. Use autotask_search_resources to find the ID.'
+        },
+        startDateTime: {
+          type: 'string',
+          description: 'ISO 8601 start date-time. Defaults to now.'
+        },
+        endDateTime: {
+          type: 'string',
+          description: 'ISO 8601 end date-time. Defaults to startDateTime.'
         }
       },
-      required: ['companyID', 'description']
+      required: ['companyID', 'description', 'actionType', 'assignedResourceID']
     }
   },
 
@@ -1603,7 +1656,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
   },
   {
     name: 'autotask_search_ticket_note_attachments',
-    description: 'Search for attachments on a specific ticket note — use this when autotask_search_ticket_notes returns a note with an empty or unhelpful `description`, since the real content is often a pasted image or file living on the note rather than in its text. Each note triggers a separate query — scope the parent note list before iterating.',
+    description: 'Search for files uploaded as attachments to a specific ticket note. Only uploaded attachments are listed: Autotask\'s REST API returns only the plain text of a Rich Text note, so images pasted inline into the note body have no attachment record and cannot be retrieved by any tool. A note with an empty `description` (flagged `contentMayBeInlineOnly: true` by autotask_search_ticket_notes) may still hold inline images that are only visible in the Autotask UI. Each note triggers a separate query — scope the parent note list before iterating.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3524,7 +3577,7 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
   },
   tickets: {
     description: 'Search, create, update tickets and manage ticket notes, attachments, charges, and audit history',
-    tools: ['autotask_search_tickets', 'autotask_get_ticket_details', 'autotask_create_ticket', 'autotask_update_ticket', 'autotask_get_ticket_note', 'autotask_search_ticket_notes', 'autotask_create_ticket_note', 'autotask_get_ticket_attachment', 'autotask_search_ticket_attachments', 'autotask_create_ticket_attachment', 'autotask_get_ticket_note_attachment', 'autotask_search_ticket_note_attachments', 'autotask_get_ticket_charge', 'autotask_search_ticket_charges', 'autotask_create_ticket_charge', 'autotask_update_ticket_charge', 'autotask_delete_ticket_charge', 'autotask_get_ticket_history', 'autotask_search_ticket_history']
+    tools: ['autotask_search_tickets', 'autotask_get_ticket_details', 'autotask_create_ticket', 'autotask_update_ticket', 'autotask_revert_ticket_update', 'autotask_get_ticket_note', 'autotask_search_ticket_notes', 'autotask_create_ticket_note', 'autotask_get_ticket_attachment', 'autotask_search_ticket_attachments', 'autotask_create_ticket_attachment', 'autotask_get_ticket_note_attachment', 'autotask_search_ticket_note_attachments', 'autotask_get_ticket_charge', 'autotask_search_ticket_charges', 'autotask_create_ticket_charge', 'autotask_update_ticket_charge', 'autotask_delete_ticket_charge', 'autotask_get_ticket_history', 'autotask_search_ticket_history']
   },
   projects: {
     description: 'Search and create projects, create and update tasks, phases, and project notes',

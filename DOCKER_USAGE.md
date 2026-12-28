@@ -123,6 +123,7 @@ docker build \
 | `LOG_LEVEL` | `info` | Logging level: `debug`, `info`, `warn`, `error` |
 | `LOG_FORMAT` | `json` | Log format: `json`, `simple` |
 | `NODE_ENV` | `production` | Node.js environment |
+| `CHANGE_RECEIPTS` | `off` | Change receipt pilot mode (`off`, `header`, or `on`) |
 | `AUTOTASK_TIMEOUT` | `30000` | API timeout in milliseconds |
 | `AUTOTASK_RETRY_ATTEMPTS` | `3` | Number of retry attempts |
 

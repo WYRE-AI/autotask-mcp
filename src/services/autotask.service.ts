@@ -6,8 +6,9 @@
 // silently drops filters), so we now bypass it entirely. Zero new runtime
 // deps — only Node 18+ built-in `fetch` via AutotaskHttpClient.
 
+import { createHmac, randomBytes } from 'node:crypto';
 import { resolveAutotaskApiUrl } from '../utils/config';
-import { AutotaskHttpClient, QueryFilter, isAbortError } from './autotask-http';
+import { AutotaskHttpClient, QueryFilter, isAbortError, type AutotaskRequestOptions } from './autotask-http';
 import {
   AutotaskContractService,
   AutotaskContractServiceUnit,
@@ -60,10 +61,21 @@ import { McpServerConfig } from '../types/mcp';
 import { Logger } from '../utils/logger';
 import { FieldInfo, PicklistValue } from './picklist.cache';
 
+let picklistHmacKey: Buffer | undefined;
+
+function picklistHmacKeyBytes(): Buffer {
+  // Workers forbid random values in global scope. Generate the key on first
+  // use and reuse it for the lifetime of this isolate or Node process.
+  return (picklistHmacKey ??= randomBytes(32));
+}
+
 /**
  * Default "match all" filter required by Autotask for unconstrained queries.
  */
 export const MATCH_ALL: QueryFilter[] = [{ op: 'gte', field: 'id', value: 0 }];
+
+/** The furthest record a paged search may reach (page * pageSize): searches fetch and slice. */
+export const MAX_PAGED_RECORDS = 10_000;
 
 /**
  * Push an `eq` filter only when `value` is not `undefined`. Replaces the
@@ -155,6 +167,25 @@ export class AutotaskService {
   }
 
   /**
+   * Identifies one customer credential set for PicklistCache: username,
+   * integration code and API URL, proven by the secret. The key contains no
+   * raw credential. The random per-process HMAC key prevents recomputing the
+   * cache key or testing secret guesses outside the process. Impersonated
+   * resources get separate keys. Returns null when credentials are incomplete.
+   */
+  getPicklistStoreKey(): string | null {
+    const { username, secret, integrationCode, apiUrl, impersonationResourceId } = this.config.autotask;
+    if (!username || !secret || !integrationCode) return null;
+    const credential = [username.toLowerCase(), integrationCode, apiUrl ?? '', secret]
+      .map((field) => `${field.length}:${field}`)
+      .join('');
+    const fingerprint = createHmac('sha256', picklistHmacKeyBytes())
+      .update(credential, 'utf16le')
+      .digest('hex');
+    return impersonationResourceId === undefined ? fingerprint : `${fingerprint}#as:${impersonationResourceId}`;
+  }
+
+  /**
    * Initialize the Autotask HTTP client with credentials.
    *
    * We only validate credentials here — the zone-resolved URL is fetched
@@ -192,6 +223,60 @@ export class AutotaskService {
   /**
    * Ensure HTTP client is initialized (with lazy initialization).
    */
+  /**
+   * One page of a search, honouring the caller's `page`. Autotask's REST API pages by cursor
+   * (nextPageUrl), not offset, so this fetches up to page*pageSize records and slices, the same
+   * pattern as searchCompanies (#101). Before this, most searches ignored `page` and every page
+   * returned the first rows again. Asking past MAX_PAGED_RECORDS is refused: narrow the filters
+   * (for example a shorter date range) instead of walking thousands of rows per call.
+   */
+  private async queryPage<T>(
+    http: AutotaskHttpClient,
+    entity: string,
+    filters: QueryFilter[],
+    options: { page?: number; pageSize?: number },
+    defaultSize: number,
+    maxSize: number,
+    keep?: (item: T) => boolean
+  ): Promise<{ items: T[]; page: number; pageSize: number }> {
+    const page = Math.max(1, Math.floor(Number(options.page) || 1));
+    const pageSize = Math.max(1, Math.min(Math.floor(Number(options.pageSize) || defaultSize), maxSize));
+    const targetEnd = page * pageSize;
+    if (targetEnd > MAX_PAGED_RECORDS) {
+      throw new Error(
+        `page ${page} with pageSize ${pageSize} reaches past record ${MAX_PAGED_RECORDS}, the paging limit. ` +
+        'Narrow the search instead (for example a shorter date range, or a resource or company filter).'
+      );
+    }
+    if (!keep) {
+      const fetched = await http.query<T>(entity, filters, { maxRecords: targetEnd });
+      return { items: fetched.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+    }
+    // A check on the returned rows (the server filter is not exact): read further until the page
+    // is full of kept rows or the results end, doubling up to MAX_PAGED_RECORDS rows read. The
+    // last read asks for one row past the limit: a result of exactly MAX_PAGED_RECORDS rows then
+    // comes back short and returns its (possibly empty or partial) last page, and only a result
+    // that really has more rows than the limit is refused.
+    let maxRecords = targetEnd;
+    for (;;) {
+      const fetched = await http.query<T>(entity, filters, { maxRecords });
+      const kept = fetched.filter(keep);
+      if (kept.length >= targetEnd || fetched.length < maxRecords) {
+        return { items: kept.slice((page - 1) * pageSize, targetEnd), page, pageSize };
+      }
+      if (maxRecords > MAX_PAGED_RECORDS) {
+        // More rows exist but the page is not full: a short page here would look like the end.
+        throw new Error(
+          `Reading page ${page} (pageSize ${pageSize}) needs more than ${MAX_PAGED_RECORDS} rows, the paging limit. ` +
+          "Narrow the search instead (for example a shorter date range, or a resource or company filter)."
+        );
+      }
+      maxRecords = maxRecords >= MAX_PAGED_RECORDS
+        ? MAX_PAGED_RECORDS + 1
+        : Math.min(maxRecords * 2, MAX_PAGED_RECORDS);
+    }
+  }
+
   private async ensureClient(): Promise<AutotaskHttpClient> {
     if (!this.http) {
       await this.ensureInitialized();
@@ -277,9 +362,29 @@ export class AutotaskService {
    * The hard cap of 20_000 is a tenant-size safety net — anything beyond that
    * suggests the cache pre-warm is the wrong tool. Logs a warning if hit.
    */
-  async listAllCompanies(maxRecords: number = 20_000): Promise<AutotaskCompany[]> {
+  async listAllCompanies(
+    maxRecords: number = 20_000,
+    onProgress?: () => void
+  ): Promise<AutotaskCompany[]> {
     const http = await this.ensureClient();
-    const companies = await http.query<AutotaskCompany>('Companies', MATCH_ALL, { maxRecords });
+    const companies: AutotaskCompany[] = [];
+    // Request only id + companyName on the wire and project each page as it
+    // arrives so full company records (addresses, UDFs, etc.) are never
+    // retained across multi-page walks.
+    await http.queryPages<AutotaskCompany>(
+      'Companies',
+      MATCH_ALL,
+      { maxRecords, includeFields: ['id', 'companyName'] },
+      (page) => {
+        for (const c of page) {
+          const slim: AutotaskCompany = {};
+          if (c.id !== undefined) slim.id = c.id;
+          if (c.companyName !== undefined) slim.companyName = c.companyName;
+          companies.push(slim);
+        }
+      },
+      onProgress
+    );
     if (companies.length === maxRecords) {
       this.logger.warn(
         `listAllCompanies: hit maxRecords cap (${maxRecords}). Some companies may be missing from downstream consumers (cache pre-warm, etc.).`
@@ -352,14 +457,10 @@ export class AutotaskService {
         filters.push({ op: 'eq', field: 'isActive', value: options.isActive });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 200);
-      const contacts = await http.query<AutotaskContact>(
-        'Contacts',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: contacts, page, pageSize } = await this.queryPage<AutotaskContact>(
+        http, 'Contacts', filters.length > 0 ? filters : MATCH_ALL, options, 25, 200);
 
-      this.logger.info(`Retrieved ${contacts.length} contacts (pageSize ${pageSize})`);
+      this.logger.info(`Retrieved ${contacts.length} contacts (page ${page}, pageSize ${pageSize})`);
       return contacts;
     } catch (error) {
       this.logger.error('Failed to search contacts:', error);
@@ -368,10 +469,32 @@ export class AutotaskService {
   }
 
   async createContact(contact: Partial<AutotaskContact>): Promise<number> {
+    // Contacts are created through their parent company:
+    // POST /Companies/{companyID}/Contacts. The collection-level POST /Contacts
+    // is not a create route (Autotask answers with an IIS HTML 404), and
+    // companyID is read-only on the Contact entity itself. Validate the parent
+    // id before any network call, because the tool layer does not enforce the
+    // schema's `required` list. Only numbers and non-blank numeric strings are
+    // accepted: Number() turns null, '', '   ', false and [] into 0, the root
+    // company. An explicit 0 is still allowed.
+    const rawCompanyID = contact.companyID as unknown;
+    const companyID =
+      typeof rawCompanyID === 'number' || (typeof rawCompanyID === 'string' && rawCompanyID.trim() !== '')
+        ? Number(rawCompanyID)
+        : NaN;
+    if (!Number.isInteger(companyID) || companyID < 0) {
+      throw new Error('Cannot create contact: companyID is required and must be a non-negative integer');
+    }
+    // isActive is a required integer field on Contacts. Default new contacts to
+    // active, and accept a boolean from callers as well as Autotask's 0/1.
+    const raw = contact.isActive as unknown;
+    const isActive = raw === undefined || raw === null ? 1 : raw === false || raw === 0 || raw === '0' ? 0 : 1;
+    const body = { ...contact, companyID, isActive };
     const http = await this.ensureClient();
     try {
-      this.logger.debug('Creating contact:', contact);
-      const id = await http.create('Contacts', contact);
+      // Log field names only: the body holds contact PII.
+      this.logger.debug('Creating contact:', { companyID, fields: Object.keys(body) });
+      const id = await http.childCreate('Companies', companyID, 'Contacts', body);
       this.logger.info(`Contact created with ID: ${id}`);
       return id;
     } catch (error) {
@@ -427,11 +550,11 @@ export class AutotaskService {
   // Tickets
   // =====================================================
 
-  async getTicket(id: number, fullDetails: boolean = false): Promise<AutotaskTicket | null> {
+  async getTicket(id: number, fullDetails: boolean = false, opts?: AutotaskRequestOptions): Promise<AutotaskTicket | null> {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Getting ticket with ID: ${id}, fullDetails: ${fullDetails}`);
-      const ticket = await http.get<AutotaskTicket>('Tickets', id);
+      const ticket = await http.get<AutotaskTicket>('Tickets', id, opts);
       if (!ticket) return null;
       return fullDetails ? ticket : this.optimizeTicketData(ticket);
     } catch (error) {
@@ -491,11 +614,11 @@ export class AutotaskService {
         filters.push({ op: 'gte', field: 'lastActivityDate', value: options.lastActivityAfter });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const tickets = await http.query<AutotaskTicket>('Tickets', filters, { maxRecords: pageSize });
+      const { items: tickets, page, pageSize } = await this.queryPage<AutotaskTicket>(
+        http, 'Tickets', filters, options, 25, 500);
       const optimized = tickets.map(t => this.optimizeTicketDataAggressive(t));
 
-      this.logger.info(`Retrieved ${optimized.length} tickets (pageSize ${pageSize})`);
+      this.logger.info(`Retrieved ${optimized.length} tickets (page ${page}, pageSize ${pageSize})`);
       return optimized;
     } catch (error) {
       this.logger.error('Failed to search tickets:', error);
@@ -581,6 +704,15 @@ export class AutotaskService {
       this.logger.error(`Failed to update ticket ${id}:`, error);
       throw error;
     }
+  }
+
+  async getBaseUrl(): Promise<string> {
+    return (await this.ensureClient()).getBaseUrl();
+  }
+
+  async revertTicketFields(id: number, restore: Record<string, unknown>, opts?: AutotaskRequestOptions): Promise<void> {
+    const http = await this.ensureClient();
+    await http.update('Tickets', id, restore, { ...opts, putFallback: false });
   }
 
   // =====================================================
@@ -854,12 +986,8 @@ export class AutotaskService {
       }
       mergeFilterEscapeHatch(filters, options.filter);
 
-      const pageSize = Math.min(options.pageSize || 25, 100);
-      const projects = await http.query<AutotaskProject>(
-        'Projects',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: projects } = await this.queryPage<AutotaskProject>(
+        http, 'Projects', filters.length > 0 ? filters : MATCH_ALL, options, 25, 100);
       const optimized = projects.map(p => this.optimizeProjectData(p));
       this.logger.info(`Retrieved ${optimized.length} projects`);
       return optimized;
@@ -1024,12 +1152,8 @@ export class AutotaskService {
           ]
         });
       }
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const resources = await http.query<AutotaskResource>(
-        'Resources',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items: resources } = await this.queryPage<AutotaskResource>(
+        http, 'Resources', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${resources.length} resources`);
       return resources;
     } catch (error) {
@@ -1856,7 +1980,19 @@ export class AutotaskService {
     return this.searchNotesImpl('accountId', companyId, opts);
   }
   async createCompanyNote(companyId: number, note: Partial<AutotaskCompanyNote>): Promise<number> {
-    return this.createNoteImpl('accountId', companyId, note as Record<string, any>);
+    // CompanyNotes is not shaped like TicketNotes/ProjectNotes. Its text fields
+    // are `name` (128) and `note` (32000), not `title`/`description`, and
+    // startDateTime/endDateTime are required. Accept the ticket-note spellings
+    // callers already use, and default both times to now (a plain note has
+    // start == end).
+    const { title, description, ...rest } = note as Record<string, any>;
+    const body: Record<string, any> = { ...rest };
+    if (body.name === undefined && title !== undefined) body.name = title;
+    if (body.note === undefined && description !== undefined) body.note = description;
+    const start = body.startDateTime ?? new Date().toISOString();
+    body.startDateTime = start;
+    body.endDateTime = body.endDateTime ?? start;
+    return this.createNoteImpl('accountId', companyId, body);
   }
 
   // =====================================================
@@ -2854,12 +2990,8 @@ export class AutotaskService {
         filters.push({ op: 'lte', field: 'postedDate', value: (options as any).postedBefore });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskBillingItem>(
-        'BillingItems',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items } = await this.queryPage<AutotaskBillingItem>(
+        http, 'BillingItems', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${items.length} billing items`);
       return items;
     } catch (error) {
@@ -2891,12 +3023,8 @@ export class AutotaskService {
         filters.push({ op: 'lte', field: 'approvalDateTime', value: (options as any).approvedBefore });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskBillingItemApprovalLevel>(
-        'BillingItemApprovalLevels',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      const { items } = await this.queryPage<AutotaskBillingItemApprovalLevel>(
+        http, 'BillingItemApprovalLevels', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500);
       this.logger.info(`Retrieved ${items.length} billing item approval levels`);
       return items;
     } catch (error) {
@@ -2940,12 +3068,14 @@ export class AutotaskService {
         filters.push({ op: 'eq', field: 'isNonBillable', value: !(options as any).billable });
       }
 
-      const pageSize = Math.min(options.pageSize || 25, 500);
-      const items = await http.query<AutotaskTimeEntry>(
-        'TimeEntries',
-        filters.length > 0 ? filters : MATCH_ALL,
-        { maxRecords: pageSize }
-      );
+      // Autotask's isNonBillable filter is not exact: billable=true still returned entries it
+      // reports as isNonBillable=true (time with no contract), so the returned value is checked too.
+      const billable = (options as any).billable;
+      const keep = billable === undefined || billable === null
+        ? undefined
+        : (t: AutotaskTimeEntry) => Boolean((t as any).isNonBillable) === !billable;
+      const { items } = await this.queryPage<AutotaskTimeEntry>(
+        http, 'TimeEntries', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500, keep);
       this.logger.info(`Retrieved ${items.length} time entries`);
       return items;
     } catch (error) {

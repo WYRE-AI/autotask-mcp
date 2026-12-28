@@ -1,9 +1,9 @@
 ---
 title: Tools Reference
-description: Complete reference for all 39 MCP tools available in the Autotask MCP Server.
+description: Reference for commonly used tools in the Autotask MCP Server.
 ---
 
-The Autotask MCP Server exposes 39 tools organized by entity type.
+The Autotask MCP Server provides 113 tools. This reference lists commonly used tools by entity type.
 
 ## Connection
 
@@ -25,7 +25,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_search_contacts` | Search for contacts | `searchTerm`, `companyID`, `isActive` |
-| `autotask_create_contact` | Create a new contact | `firstName`, `lastName`, `companyID` (required) |
+| `autotask_create_contact` | Create a new contact under its company (`POST /Companies/{companyID}/Contacts`) | `firstName`, `lastName`, `companyID` (required), `isActive` (optional, defaults to true) |
 
 ## Tickets
 
@@ -35,6 +35,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | `autotask_get_ticket_details` | Get one ticket: description, status/priority/queue, company, contact, assignee, dates, linked configuration item, resolution, custom fields (UDFs) and recent notes, then the full ticket record as JSON | `ticketID` (required), `fullDetails` (untruncated description/resolution and all UDFs) |
 | `autotask_create_ticket` | Create a new ticket | `title`, `companyID` (required), `priority`, `status`, `queueID`, `description` |
 | `autotask_update_ticket` | Update a ticket; only provided fields change. `serviceLevelAgreementID: null` removes the SLA so Autotask stops recomputing the due date | `ticketId` (required), `status`, `priority`, `assignedResourceID`, `assignedResourceRoleID`/`assignedResourceRoleName`, `dueDateTime`, `serviceLevelAgreementID` |
+| `autotask_revert_ticket_update` | Restore ticket fields from a change receipt after checking for conflicts. The check and write are not atomic, so a change between them can be overwritten. Assignment resource and role must be restored together. | `ticketId`, `restore`, `expect` (required), `receiptId` (optional) |
 
 ## Time Entries
 
@@ -61,7 +62,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `autotask_get_ticket_note` | Get a specific ticket note | `ticketId`, `noteId` (both required) |
-| `autotask_search_ticket_notes` | Search notes on a ticket | `ticketId` (required) |
+| `autotask_search_ticket_notes` | Search notes on a ticket (plain text only; empty notes are flagged `contentMayBeInlineOnly: true`) | `ticketId` (required) |
 | `autotask_create_ticket_note` | Add a note to a ticket | `ticketId`, `title`, `description` (all required) |
 
 ## Project Notes
@@ -78,7 +79,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 |------|-------------|----------------|
 | `autotask_get_company_note` | Get a specific company note | `companyId`, `noteId` (both required) |
 | `autotask_search_company_notes` | Search notes on a company | `companyId` (required) |
-| `autotask_create_company_note` | Add a note to a company | `companyId`, `title`, `description` (all required) |
+| `autotask_create_company_note` | Add a note to a company | `companyID`, `description`, `actionType`, `assignedResourceID` (required); `title`, `startDateTime`, `endDateTime` (`startDateTime` defaults to now; `endDateTime` defaults to `startDateTime`) |
 
 ## Attachments
 
@@ -86,7 +87,7 @@ The Autotask MCP Server exposes 39 tools organized by entity type.
 |------|-------------|----------------|
 | `autotask_get_ticket_attachment` | Get a ticket attachment | `ticketId`, `attachmentId` (both required) |
 | `autotask_search_ticket_attachments` | Search attachments on a ticket | `ticketId` (required) |
-| `autotask_get_ticket_note_attachment` | Get an attachment on a ticket note (e.g. a pasted screenshot) | `ticketNoteId`, `attachmentId` (both required) |
+| `autotask_get_ticket_note_attachment` | Get a file uploaded as an attachment to a ticket note (inline pasted images are not retrievable) | `ticketNoteId`, `attachmentId` (both required) |
 | `autotask_search_ticket_note_attachments` | Search attachments on a ticket note | `ticketNoteId` (required) |
 
 ## Financial

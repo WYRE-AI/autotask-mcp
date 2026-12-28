@@ -7,6 +7,7 @@
 // Zero new runtime deps — Node 18+ built-in `fetch` only.
 
 import { resolveAutotaskApiUrl, invalidateZoneUrlCache } from '../utils/config';
+import { isZoneDE1 } from '../utils/receipt';
 import { Logger } from '../utils/logger';
 import { abortError as makeAbortError, isAbortError, withTimeout } from '../utils/abort';
 import {
@@ -15,6 +16,19 @@ import {
   markImpersonationRejected,
   resolveResourceIdByEmail,
 } from './impersonation-resolver';
+
+export interface AutotaskRequestOptions {
+  refuseDE1?: boolean;
+}
+
+export class ZoneDE1RefusedError extends Error {
+  readonly code = 'undo_disabled_zone';
+
+  constructor() {
+    super('Ticket undo is disabled in Autotask zone DE1.');
+    this.name = 'ZoneDE1RefusedError';
+  }
+}
 
 export interface QueryFilter {
   op: string;
@@ -158,14 +172,19 @@ const REQUEST_TIMEOUT_MS = 60_000;
 // re-tripping while still over.
 const DEFAULT_RETRY_AFTER_SECONDS = 60;
 
-function parseRetryAfter(headerValue: string | null): number {
+/**
+ * Whole seconds to wait, never less than 1: `Retry-After: 0` or an HTTP-date
+ * in the past gives 1, so `retryAfterSeconds`, the "Try again in N s."
+ * message and the cooldown deadline all carry the same N.
+ */
+export function parseRetryAfter(headerValue: string | null): number {
   if (!headerValue) return DEFAULT_RETRY_AFTER_SECONDS;
   // RFC 7231: either an integer count of seconds, or an HTTP-date.
   const asInt = Number.parseInt(headerValue, 10);
-  if (Number.isFinite(asInt) && asInt >= 0) return asInt;
+  if (Number.isFinite(asInt) && asInt >= 0) return Math.max(1, asInt);
   const asDate = Date.parse(headerValue);
   if (Number.isFinite(asDate)) {
-    return Math.max(0, Math.ceil((asDate - Date.now()) / 1000));
+    return Math.max(1, Math.ceil((asDate - Date.now()) / 1000));
   }
   return DEFAULT_RETRY_AFTER_SECONDS;
 }
@@ -185,7 +204,14 @@ function parseRetryAfter(headerValue: string | null): number {
  * the zone cache): in gateway mode client instances are per-request, so an
  * instance-level gate would never trip across calls.
  */
-const rateLimitCooldowns = new Map<string, number>();
+const rateLimitCooldowns = new Map<string, Cooldown>();
+
+interface Cooldown {
+  /** When the local gate opens again (Retry-After capped at MAX_COOLDOWN_MS). */
+  gateUntil: number;
+  /** When Autotask said to try again (uncapped Retry-After), reported to callers. */
+  retryAt: number;
+}
 
 /** Cap a bad/hostile Retry-After header so it can't lock a tenant out for long. */
 const MAX_COOLDOWN_MS = 5 * 60 * 1000;
@@ -432,20 +458,23 @@ function threadLimitError(detail: string, retriesUsed: number): AutotaskRateLimi
       : 'Create/update calls are not retried automatically.';
   return new AutotaskRateLimitError(
     `Autotask concurrent thread threshold exceeded (HTTP 429). This call was rejected before Autotask processed it, so it was NOT applied. ${retryNote} ` +
-      `Do not fan out parallel calls; in-flight requests are already capped per tenant. Detail: ${detail}`,
+      `Try again in 1 s. Do not fan out parallel calls; in-flight requests are already capped per tenant. Detail: ${detail}`,
     1,
   );
 }
 
 function assertNotCoolingDown(cooldownKey: string): void {
-  const cooldownUntil = rateLimitCooldowns.get(cooldownKey);
-  if (cooldownUntil === undefined) return;
-  const remainingSeconds = Math.ceil((cooldownUntil - Date.now()) / 1000);
-  if (remainingSeconds > 0) {
+  const cooldown = rateLimitCooldowns.get(cooldownKey);
+  if (cooldown === undefined) return;
+  const now = Date.now();
+  if (cooldown.gateUntil > now) {
+    // The gate uses the capped deadline; the caller is told Autotask's own
+    // (possibly longer) Retry-After.
+    const remainingSeconds = Math.max(1, Math.ceil((Math.max(cooldown.retryAt, cooldown.gateUntil) - now) / 1000));
     throw new AutotaskRateLimitError(
       `Autotask API threshold exceeded (HTTP 429) — this tenant is in a ${remainingSeconds}s cooldown and this call was NOT sent upstream. ` +
         `Do NOT retry until the cooldown passes; retries cannot succeed and querying again immediately only delays recovery. ` +
-        `Wait ${remainingSeconds}s, or ask the user to narrow the workload (smaller date ranges, specific IDs).`,
+        `Try again in ${remainingSeconds} s. Or ask the user to narrow the workload (smaller date ranges, specific IDs).`,
       remainingSeconds,
     );
   }
@@ -465,6 +494,18 @@ function assertSafeRelativePath(path: string): void {
   ) {
     throw new Error('Autotask rawRequest: path must be a relative path beginning with "/" (no scheme, host, or traversal)');
   }
+}
+
+/**
+ * The entity in a by-ID response, or null when there is none. Autotask answers
+ * most reads with `{ item: {...} }` (some legacy routes put the entity at top
+ * level), and an unknown ID with HTTP 200 and `{ item: null }`, not a 404.
+ */
+function unwrapItem<T>(res: unknown): T | null {
+  if (res !== null && typeof res === 'object' && 'item' in res) {
+    return (res as { item?: T | null }).item || null;
+  }
+  return (res as T | undefined) || null;
 }
 
 /**
@@ -517,7 +558,7 @@ export class AutotaskHttpClient {
     return resourceId === undefined ? undefined : { resourceId, source: 'email' };
   }
 
-  private async baseUrl(signal?: AbortSignal): Promise<string> {
+  async getBaseUrl(signal?: AbortSignal): Promise<string> {
     if (this.resolvedBaseUrl) return this.resolvedBaseUrl;
     const url = await resolveAutotaskApiUrl(this.username, this.apiUrl, this.logger, fetch, { signal });
     // Normalize: strip trailing slashes and append /v1.0 root.
@@ -556,7 +597,8 @@ export class AutotaskHttpClient {
    * through `send()` and do not acquire a second slot — re-entering
    * `request()` here would deadlock when every slot is already taken.
    */
-  private async request<T>(method: string, path: string, body?: any, isZoneRetry = false, signal?: AbortSignal): Promise<T> {
+  private async request<T>(method: string, path: string, body?: any, opts?: AutotaskRequestOptions & { signal?: AbortSignal }): Promise<T> {
+    const signal = opts?.signal;
     const cooldownKey = this.username.toLowerCase();
     if (signal?.aborted) throw abortError(method, path);
     // Fail before taking a slot when this tenant is already in an hourly
@@ -577,7 +619,7 @@ export class AutotaskHttpClient {
       ) {
         impersonation = undefined;
       }
-      return await this.send<T>(method, path, body, { isZoneRetry, threadRetries: 0, impersonation, signal });
+      return await this.send<T>(method, path, body, { ...opts, isZoneRetry: false, threadRetries: 0, impersonation, signal });
     } finally {
       release();
     }
@@ -587,12 +629,14 @@ export class AutotaskHttpClient {
     method: string,
     path: string,
     body: any,
-    opts: { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
+    opts: AutotaskRequestOptions & { isZoneRetry: boolean; threadRetries: number; impersonation?: Impersonation | undefined; signal?: AbortSignal | undefined },
   ): Promise<T> {
     const cooldownKey = this.username.toLowerCase();
-    const url = path.startsWith('http') ? path : `${await this.baseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
+    const url = path.startsWith('http') ? path : `${await this.getBaseUrl(opts.signal)}${path.startsWith('/') ? '' : '/'}${path}`;
     // An abort during zone resolution must not start the request.
     if (opts.signal?.aborted) throw abortError(method, path);
+
+    if (opts.refuseDE1 && isZoneDE1(url)) throw new ZoneDE1RefusedError();
 
     this.logger.debug(`Autotask HTTP ${method} ${url}`);
 
@@ -682,10 +726,11 @@ export class AutotaskHttpClient {
         // Arm the per-tenant cooldown gate so any further calls (including
         // LLM retry-spam and mapping-cache lookups) fail fast locally until
         // the window passes instead of piling onto the throttled tenant.
-        rateLimitCooldowns.set(
-          cooldownKey,
-          Date.now() + Math.min(retryAfter * 1000, MAX_COOLDOWN_MS),
-        );
+        const armedAt = Date.now();
+        rateLimitCooldowns.set(cooldownKey, {
+          gateUntil: armedAt + Math.min(retryAfter * 1000, MAX_COOLDOWN_MS),
+          retryAt: armedAt + retryAfter * 1000,
+        });
         // Single-line message that LLMs will read verbatim — instruct against
         // retry, surface the wait, point at the underlying issue. The structured
         // `retryAfterSeconds` field lets handlers do programmatic things too.
@@ -693,7 +738,7 @@ export class AutotaskHttpClient {
           `Autotask API threshold exceeded (HTTP 429). Do NOT retry this call automatically — ` +
           `the next ${retryAfter}s will likely hit 429 again, and repeated retries can extend the ` +
           `cooldown. Ask the user to scope the query (e.g. narrow date range, filter by company/ticket ID) ` +
-          `or wait ${retryAfter}s before trying again. Detail: ${detail}`,
+          `or wait before trying again. Try again in ${retryAfter} s. Detail: ${detail}`,
           retryAfter,
         );
       }
@@ -797,7 +842,7 @@ export class AutotaskHttpClient {
       }
     }
 
-    const base = await this.baseUrl();
+    const base = await this.getBaseUrl();
     const absoluteUrl = `${base}${finalPath}`;
     if (new URL(absoluteUrl).host !== new URL(base).host) {
       throw new Error('Autotask rawRequest: refusing to send to non-zone host');
@@ -813,16 +858,69 @@ export class AutotaskHttpClient {
   /**
    * GET /{Entity}/{id} — returns the entity, or null on 404.
    */
-  async get<T>(entity: string, id: number): Promise<T | null> {
+  async get<T>(entity: string, id: number, opts?: AutotaskRequestOptions): Promise<T | null> {
     try {
-      const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`);
+      const res = await this.request<{ item?: T } & T>('GET', `/${entity}/${id}`, undefined, opts);
       // Autotask returns { item: {...} } but some legacy routes return the entity at top level.
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) return null;
       throw err;
     }
+  }
+
+  /**
+   * Stream pages from POST /{Entity}/query, invoking `onPage` with each page's
+   * slice (already capped so total delivered items never exceed `maxRecords`).
+   * Callers that only need a projection (e.g. ID-to-name maps) can drop raw
+   * page objects immediately instead of retaining every page in memory.
+   */
+  async queryPages<T>(
+    entity: string,
+    filter: QueryFilter[],
+    opts: QueryOptions = {},
+    onPage: (items: T[]) => void,
+    onProgress?: () => void
+  ): Promise<number> {
+    const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
+    const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
+    const body: Record<string, any> = {
+      filter,
+      MaxRecords: pageSize,
+    };
+    if (opts.includeFields && opts.includeFields.length > 0) {
+      body.IncludeFields = opts.includeFields;
+    }
+
+    let delivered = 0;
+    const emit = (pageItems: T[] | undefined) => {
+      if (!pageItems || pageItems.length === 0 || delivered >= totalCap) return;
+      const remaining = totalCap - delivered;
+      const slice = pageItems.length > remaining ? pageItems.slice(0, remaining) : pageItems;
+      delivered += slice.length;
+      onPage(slice);
+    };
+
+    let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
+    onProgress?.();
+    emit(resp?.items);
+
+    while (
+      resp?.pageDetails?.nextPageUrl &&
+      delivered < totalCap
+    ) {
+      // Autotask's thread-safe pagination returns nextPageUrl as
+      // `/{entity}/query/next?paging=...` and requires the SAME POST + filter
+      // body as the initial query; a GET returns HTTP 405 ("does not support
+      // http method 'GET'"), which silently truncates large result sets (e.g.
+      // the company name cache never loads past the first page).
+      resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
+      onProgress?.();
+      emit(resp?.items);
+    }
+
+    return delivered;
   }
 
   /**
@@ -847,34 +945,11 @@ export class AutotaskHttpClient {
     filter: QueryFilter[],
     opts: QueryOptions = {}
   ): Promise<T[]> {
-    const totalCap = opts.maxRecords ?? AUTOTASK_MAX_PAGE_SIZE;
-    const pageSize = Math.min(totalCap, AUTOTASK_MAX_PAGE_SIZE);
-    const body: Record<string, any> = {
-      filter,
-      MaxRecords: pageSize,
-    };
-    if (opts.includeFields && opts.includeFields.length > 0) {
-      body.IncludeFields = opts.includeFields;
-    }
-
     const items: T[] = [];
-    let resp = await this.request<QueryResponse<T>>('POST', `/${entity}/query`, body);
-    if (resp?.items) items.push(...resp.items);
-
-    while (
-      resp?.pageDetails?.nextPageUrl &&
-      items.length < totalCap
-    ) {
-      // Autotask's thread-safe pagination returns nextPageUrl as
-      // `/{entity}/query/next?paging=...` and requires the SAME POST + filter
-      // body as the initial query; a GET returns HTTP 405 ("does not support
-      // http method 'GET'"), which silently truncates large result sets (e.g.
-      // the company name cache never loads past the first page).
-      resp = await this.request<QueryResponse<T>>('POST', resp.pageDetails.nextPageUrl, body);
-      if (resp?.items) items.push(...resp.items);
-    }
-
-    return items.slice(0, totalCap);
+    await this.queryPages<T>(entity, filter, opts, (page) => {
+      items.push(...page);
+    });
+    return items;
   }
 
   /**
@@ -916,16 +991,16 @@ export class AutotaskHttpClient {
     entity: string,
     id: number,
     body: Record<string, any>,
-    { putFallback = true }: { putFallback?: boolean } = {}
+    { putFallback = true, ...opts }: AutotaskRequestOptions & { putFallback?: boolean } = {}
   ): Promise<void> {
     try {
-      await this.request<void>('PATCH', `/${entity}`, { ...body, id });
+      await this.request<void>('PATCH', `/${entity}`, { ...body, id }, opts);
     } catch (err) {
       if (putFallback && (err as { status?: number })?.status === 404) {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id });
+        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id }, opts);
         return;
       }
       throw err;
@@ -947,8 +1022,7 @@ export class AutotaskHttpClient {
       'GET',
       `/${entity}/entityInformation/fields`,
       undefined,
-      false,
-      opts?.signal
+      opts
     );
     return { fields: res?.fields || res?.items || [] };
   }
@@ -979,7 +1053,7 @@ export class AutotaskHttpClient {
         'GET',
         `/${parentEntity}/${parentId}/${childEntity}/${childId}`
       );
-      return ((res as any)?.item ?? (res as any)) || null;
+      return unwrapItem<T>(res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) return null;
@@ -1016,16 +1090,18 @@ export class AutotaskHttpClient {
         `/${parentEntity}/${parentId}/${childEntity}/query`,
         body
       );
-      return res?.items || [];
+      return (res?.items || []).slice(0, pageSize);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('HTTP 404')) {
-        // Fallback: GET /{Parent}/{id}/{Child} returns { items: [...] }
+        // Fallback: GET /{Parent}/{id}/{Child} returns { items: [...] }. It
+        // takes no MaxRecords and returns a full page (up to 500), so apply
+        // the caller's limit here.
         const res = await this.request<QueryResponse<T>>(
           'GET',
           `/${parentEntity}/${parentId}/${childEntity}`
         );
-        return res?.items || [];
+        return (res?.items || []).slice(0, pageSize);
       }
       throw err;
     }

@@ -72,12 +72,12 @@ describe('autotask_create_ticket dueDateTime', () => {
       description: 'Monthly dispatch time',
       status: 1,
       priority: 2,
-      dueDateTime: '2026-08-31T23:59:00Z',
+      dueDateTime: '2099-08-31T23:59:00Z',
     });
 
     expect(result.isError).toBeFalsy();
     const body = firstRequestBody(fetchMock);
-    expect(body.dueDateTime).toBe('2026-08-31T23:59:00Z');
+    expect(body.dueDateTime).toBe('2099-08-31T23:59:00Z');
     expect(body.title).toBe('Dispatch Time Entry August');
   });
 
@@ -91,5 +91,41 @@ describe('autotask_create_ticket dueDateTime', () => {
     });
 
     expect(firstRequestBody(fetchMock)).not.toHaveProperty('dueDateTime');
+  });
+});
+
+describe('autotask_create_ticket refuses a due date in the past', () => {
+  const { assertDueDateNotPast, DUE_DATE_PAST_GRACE_MS } = require('../src/handlers/tool.handler');
+  const NOW = Date.parse('2026-11-30T11:00:00Z');   // 10 pm in Melbourne (AEDT)
+
+  test('a past due date is refused, saying why and what to use', () => {
+    // The live case: created at 10 pm with "today 5:00 pm" (Melbourne).
+    expect(() => assertDueDateNotPast('2026-11-30T17:00:00+11:00', NOW)).toThrow(/in the past.*Nothing was created.*next business day/s);
+  });
+
+  test('now, the future, a few minutes of clock skew, nothing, or an unparseable value pass', () => {
+    expect(() => assertDueDateNotPast('2026-12-01T17:00:00+11:00', NOW)).not.toThrow();
+    expect(() => assertDueDateNotPast(new Date(NOW).toISOString(), NOW)).not.toThrow();
+    expect(() => assertDueDateNotPast(new Date(NOW - DUE_DATE_PAST_GRACE_MS + 1000).toISOString(), NOW)).not.toThrow();
+    expect(() => assertDueDateNotPast(undefined, NOW)).not.toThrow();
+    expect(() => assertDueDateNotPast('', NOW)).not.toThrow();
+    expect(() => assertDueDateNotPast('not a date', NOW)).not.toThrow();
+  });
+
+  test('the tool call is refused before anything is sent to Autotask', async () => {
+    const fetchMock = mockFetchOk({ itemId: 1 });
+    const handler = new AutotaskToolHandler(new AutotaskService(config, logger), logger);
+    const result = await handler.callTool('autotask_create_ticket', {
+      companyID: 1, title: 'x', description: 'y', status: 1, priority: 2,
+      dueDateTime: '2020-01-01T00:00:00Z',
+    });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result)).toMatch(/in the past/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test('the description tells the model the due date must be after now', () => {
+    const create = TOOL_DEFINITIONS.find(t => t.name === 'autotask_create_ticket');
+    expect((create!.inputSchema.properties as any).dueDateTime.description).toMatch(/Must be after the current time/);
   });
 });

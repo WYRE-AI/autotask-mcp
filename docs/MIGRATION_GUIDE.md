@@ -142,6 +142,7 @@ curl -X POST http://127.0.0.1:8080/mcp \
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AUTH_MODE` | `env` | Authentication mode: `env` or `gateway` |
+| `CHANGE_RECEIPTS` | `off` | Change receipt pilot mode (`off`, `header`, or `on`) |
 | `MCP_TRANSPORT` | `stdio` | Transport: `stdio` or `http` |
 | `MCP_HTTP_PORT` | `8080` | HTTP port (when transport=http) |
 | `MCP_HTTP_HOST` | `0.0.0.0` when a secret is set; `127.0.0.1` without one | HTTP host (when transport=http). A configured secret honors this. `MCP_ALLOW_INSECURE_DEV=1` forces `127.0.0.1`. |

@@ -3,8 +3,8 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
-import { AutotaskRateLimitError } from '../services/autotask-http.js';
-import { PicklistCache, PicklistValue } from '../services/picklist.cache.js';
+import { AutotaskRateLimitError, ZoneDE1RefusedError, type AutotaskRequestOptions } from '../services/autotask-http.js';
+import { FieldsUnavailable, PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
 import { MappingService } from '../utils/mapping.service.js';
@@ -13,11 +13,50 @@ import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
 import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
 import { vendorStatus } from '../utils/vendor-error.js';
 import { buildTicketSearchParams } from './intent-router.js';
+import {
+  buildReceipt, isRestoreValue, isSecretField, isZoneDE1, MAX_UNDO_STRING_LENGTH,
+  RECEIPT_META_KEY, REVERTIBLE_TICKET_FIELDS, REVERT_TICKET_TOOL, safeErrorDetail, valuesEqual,
+  type ChangeReceipt, type RestoreValue,
+} from '../utils/receipt.js';
+
+interface DispatchResult {
+  result: any;
+  message: string;
+  receipt?: ChangeReceipt | undefined;
+}
+
+class RevertTicketError extends Error {
+  constructor(message: string, readonly details: Record<string, unknown>) {
+    super(message);
+  }
+}
+
+function validRestoreFields(value: unknown): value is Record<string, RestoreValue> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([field, entry]) =>
+      REVERTIBLE_TICKET_FIELDS.has(field) && isRestoreValue(entry) &&
+      (typeof entry !== 'string' || entry.length <= MAX_UNDO_STRING_LENGTH)
+    );
+}
+
+function ticketChangeWarnings(fields: string[]): string[] {
+  const warnings: string[] = [];
+  if (fields.includes('status')) warnings.push('status_change_may_notify');
+  if (fields.includes('assignedResourceID')) warnings.push('assignment_change_may_notify');
+  return warnings;
+}
 
 // Default concurrency for company/resource name enrichment. Autotask allows
 // only a handful of concurrent API threads per integration, so enrichment is
 // fanned out in small batches rather than all at once (see enhanceItems).
 const DEFAULT_ENHANCE_CONCURRENCY = 3;
+
+const PICKLIST_LOOKUP_TOOLS = new Set([
+  'autotask_list_queues',
+  'autotask_list_ticket_statuses',
+  'autotask_list_ticket_priorities',
+  'autotask_get_field_info',
+]);
 
 function resolveEnhanceConcurrency(raw: string | undefined): number {
   const parsed = parseInt(raw ?? '', 10);
@@ -46,6 +85,20 @@ function normalizeCompanyIdAlias(args: Record<string, any>): Record<string, any>
 
 // Fields accepted by autotask_create_ticket / autotask_update_ticket.
 // Keep this list in sync with the tool definitions in tool.definitions.ts.
+/**
+ * Autotask's REST API returns only the plain-text version of a Rich Text
+ * note, and creates no attachment record for images pasted into the note body
+ * (#316). A note whose `description` is empty or whitespace-only may therefore
+ * still carry inline images that only the Autotask UI can show. Flag those
+ * notes so an agent doesn't read them as "no data". No extra API calls.
+ */
+export function flagInlineOnlyNotes<T extends { description?: unknown }>(notes: T[]): T[] {
+  return notes.map(note => {
+    const text = typeof note?.description === 'string' ? note.description : '';
+    return text.trim() === '' ? { ...note, contentMayBeInlineOnly: true } : note;
+  });
+}
+
 const TICKET_WRITABLE_FIELDS = [
   'companyID',
   'title',
@@ -132,6 +185,25 @@ function buildTaskPayload(args: Record<string, any>): Record<string, any> {
   return payload;
 }
 
+/** A new ticket's due date may lag the clock by this much (the model's clock and ours differ). */
+export const DUE_DATE_PAST_GRACE_MS = 5 * 60 * 1000;
+
+/**
+ * A new ticket must not be due in the past: Autotask accepts it and the ticket is overdue (SLA
+ * missed) from the moment it is created. Seen live: a ticket created at 10 pm with "today
+ * 5:00 pm". Unparseable values are left to Autotask, which reports them itself.
+ */
+export function assertDueDateNotPast(due: unknown, now: number = Date.now()): void {
+  if (typeof due !== 'string' || !due.trim()) return;
+  const t = Date.parse(due);
+  if (Number.isNaN(t) || t >= now - DUE_DATE_PAST_GRACE_MS) return;
+  throw new Error(
+    `dueDateTime ${due} is in the past (it is now ${new Date(now).toISOString()}), so the new ticket would be overdue ` +
+    'from the start. Nothing was created. Use a time after now: outside business hours the next business day, and for ' +
+    'work already completed, the current time.'
+  );
+}
+
 function buildTicketPayload(args: Record<string, any>): Record<string, any> {
   const payload: Record<string, any> = {};
   for (const field of TICKET_WRITABLE_FIELDS) {
@@ -175,6 +247,25 @@ export interface McpToolResult {
    */
   structuredContent?: Record<string, unknown>;
   isError?: boolean;
+  _meta?: Record<string, unknown>;
+}
+
+/** Strict ISO 8601 date-time: YYYY-MM-DDTHH:MM[:SS[.sss]] with optional Z or +/-HH:MM offset, and a real calendar date. */
+function isIso8601DateTime(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
+  if (!m) return false;
+  const [year, month, day, hour, minute] = [m[1], m[2], m[3], m[4], m[5]].map(Number);
+  const second = m[6] === undefined ? 0 : Number(m[6]);
+  if (month! < 1 || month! > 12 || hour! > 23 || minute! > 59 || second > 59) return false;
+  const leap = (year! % 4 === 0 && year! % 100 !== 0) || year! % 400 === 0;
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month! - 1]!;
+  if (day! < 1 || day! > daysInMonth) return false;
+  if (m[7] && m[7] !== 'Z') {
+    const [oh, om] = m[7].slice(1).split(':').map(Number);
+    if (oh! > 23 || om! > 59) return false;
+  }
+  return true;
 }
 
 export class AutotaskToolHandler {
@@ -186,14 +277,22 @@ export class AutotaskToolHandler {
   private lazyLoading: boolean;
   private enhanceConcurrency: number;
 
-  constructor(autotaskService: AutotaskService, logger: Logger, lazyLoading = false) {
+  constructor(
+    autotaskService: AutotaskService,
+    logger: Logger,
+    lazyLoading = false,
+    private readonly changeReceipts = false
+  ) {
     this.autotaskService = autotaskService;
     this.logger = logger;
     this.lazyLoading = lazyLoading;
     this.enhanceConcurrency = resolveEnhanceConcurrency(process.env.AUTOTASK_ENHANCE_CONCURRENCY);
+    // Shared across same-tenant handlers (see tenantPicklistStore), so gateway
+    // mode's per-request handlers stop refetching field info on every call.
     this.picklistCache = new PicklistCache(
       logger,
-      (entityType, opts) => this.autotaskService.getFieldInfo(entityType, opts)
+      (entityType, opts) => this.autotaskService.getFieldInfo(entityType, opts),
+      this.autotaskService.getPicklistStoreKey() ?? undefined
     );
   }
 
@@ -201,15 +300,13 @@ export class AutotaskToolHandler {
     if (!this.mappingService) {
       // Per-toolHandler MappingService instance. In gateway mode this
       // toolHandler is created per-request (see McpServer.buildPerRequestHandlers),
-      // so each tenant gets a MappingService bound to its own AutotaskService —
-      // company/resource caches cannot leak across tenants. The tenantKey
-      // lets same-tenant instances share warmed cache DATA across requests
-      // (keyed by credential, so isolation still holds) — without it, every
-      // request re-walked the tenant's full company list, stalling responses
-      // past the gateway timeout on large tenants.
+      // so each instance is bound to its request's AutotaskService. The same
+      // credential HMAC used by the picklist store lets matching requests
+      // share warmed company/resource names and avoid repeating the full
+      // company walk, which can exceed the gateway timeout on large tenants.
       this.mappingService = await MappingService.create(this.autotaskService, this.logger, {
         lazyLoading: this.lazyLoading,
-        tenantKey: this.autotaskService.getTenantKey() ?? undefined,
+        tenantKey: this.autotaskService.getPicklistStoreKey() ?? undefined,
       });
     }
     return this.mappingService;
@@ -290,8 +387,8 @@ export class AutotaskToolHandler {
         return labels;
       }
       if (!fields || fields.length === 0) {
-        // PicklistCache turns a vendor failure into [] and caches it forever;
-        // drop that so the next call retries instead of never labelling again.
+        // A failure rejects (handled below), so this is Autotask answering
+        // with no fields. Don't keep that for the cache TTL; the next call retries.
         this.picklistCache.clearCache('Companies');
         return labels;
       }
@@ -360,6 +457,24 @@ export class AutotaskToolHandler {
       );
       return null;
     }
+  }
+
+  /**
+   * A Tickets picklist as { id, name, isActive }, for the list_* tools. A
+   * failed load with nothing cached is an error carrying the vendor status; a
+   * stale copy after a failed refresh is returned with a note saying so.
+   */
+  private async listTicketPicklist(fieldName: string, label: string): Promise<{ result: unknown; message: string }> {
+    const { values, unavailable } = await this.picklistCache.lookupPicklistValues('Tickets', fieldName);
+    const httpStatus = unavailable?.status !== undefined ? ` (HTTP ${unavailable.status})` : '';
+    if (unavailable && values.length === 0) {
+      throw fieldsUnavailableError(`Could not load ${label} from Autotask${httpStatus}.`, unavailable);
+    }
+    const staleNote = unavailable ? ` (cached copy: refreshing from Autotask failed${httpStatus})` : '';
+    return {
+      result: values.map(v => ({ id: v.value, name: v.label, isActive: v.isActive })),
+      message: `Found ${values.length} ${label}${staleNote}`,
+    };
   }
 
   /**
@@ -1034,12 +1149,152 @@ export class AutotaskToolHandler {
     payload.assignedResourceRoleID = await this.autotaskService.resolveRoleForResource(payload.assignedResourceID, roleName);
   }
 
+  private async readTicketState(ticketId: number, opts?: AutotaskRequestOptions): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.autotaskService.getTicket(ticketId, true, opts);
+    } catch (err) {
+      if (err instanceof ZoneDE1RefusedError) throw err;
+      this.logger.warn(`Ticket state unavailable after a best-effort read: ${safeErrorDetail(err)}`);
+      return null;
+    }
+  }
+
+  private async makeReceipt(
+    build: () => ChangeReceipt | Promise<ChangeReceipt>
+  ): Promise<ChangeReceipt | undefined> {
+    if (!this.changeReceipts) return undefined;
+    try {
+      return await build();
+    } catch (err) {
+      this.logger.warn(`Could not build change receipt: ${safeErrorDetail(err)}`);
+      return undefined;
+    }
+  }
+
+  private async ticketUpdateReceipt(
+    ticketId: number,
+    payload: Record<string, unknown>,
+    before: Record<string, unknown> | null
+  ): Promise<ChangeReceipt> {
+    const after = await this.readTicketState(ticketId);
+    const sentFields = Object.keys(payload);
+    const changedFields = before && after
+      ? sentFields.filter(field => !valuesEqual(before[field], after[field], field))
+      : sentFields;
+    const fields = {
+      tool: 'autotask_update_ticket',
+      operation: 'update' as const,
+      entity: { type: 'Ticket', id: ticketId },
+      changedFields,
+      warnings: ticketChangeWarnings(changedFields),
+    };
+
+    if (isZoneDE1(await this.autotaskService.getBaseUrl())) return buildReceipt(fields, 'undo_disabled_zone');
+    if (!before) return buildReceipt(fields, 'before_state_unavailable');
+    if (!after) return buildReceipt(fields, 'after_state_unavailable');
+    if (!changedFields.length) return buildReceipt(fields, 'no_change');
+    if (changedFields.some(field => !valuesEqual(after[field], payload[field], field))) {
+      return buildReceipt(fields, 'concurrent_change');
+    }
+    if (changedFields.some(isSecretField)) return buildReceipt(fields, 'redacted_field');
+    if (changedFields.some(field => !REVERTIBLE_TICKET_FIELDS.has(field))) {
+      return buildReceipt(fields, 'field_not_revertible');
+    }
+
+    const undoFields = new Set(changedFields);
+    if (undoFields.has('assignedResourceID') || undoFields.has('assignedResourceRoleID')) {
+      undoFields.add('assignedResourceID');
+      undoFields.add('assignedResourceRoleID');
+    }
+    for (const field of undoFields) {
+      const expectedValue = Object.prototype.hasOwnProperty.call(payload, field) ? payload[field] : before[field];
+      if (!valuesEqual(after[field], expectedValue, field)) {
+        return buildReceipt(fields, 'concurrent_change');
+      }
+    }
+    return buildReceipt(fields, {
+      restore: Object.fromEntries([...undoFields].map(field => [field, before[field]])),
+      expect: Object.fromEntries([...undoFields].map(field => [field, after[field]])),
+    });
+  }
+
+  private async revertTicketUpdate(
+    ticketId: number,
+    restore: unknown,
+    expect: unknown
+  ): Promise<DispatchResult> {
+    if (typeof ticketId !== 'number' || !Number.isFinite(ticketId)) {
+      throw new RevertTicketError('A numeric ticketId is required.', { code: 'invalid_restore' });
+    }
+    if (!validRestoreFields(restore) || !validRestoreFields(expect)) {
+      throw new RevertTicketError('Invalid restore or expect fields.', { code: 'invalid_restore' });
+    }
+    const restoredFields = Object.keys(restore).sort();
+    if (!restoredFields.length || restoredFields.length !== Object.keys(expect).length ||
+        restoredFields.some(field => !Object.prototype.hasOwnProperty.call(expect, field))) {
+      throw new RevertTicketError('Restore and expect must contain the same non-empty set of fields.', {
+        code: 'invalid_restore',
+      });
+    }
+    if (restoredFields.includes('assignedResourceID') !== restoredFields.includes('assignedResourceRoleID')) {
+      throw new RevertTicketError('Both assignment fields must be restored together.', { code: 'invalid_restore' });
+    }
+    if (isZoneDE1(await this.autotaskService.getBaseUrl())) {
+      throw new ZoneDE1RefusedError();
+    }
+    const opts = { refuseDE1: true };
+    const current: Record<string, unknown> | null = await this.autotaskService.getTicket(ticketId, true, opts);
+    if (!current) {
+      throw new RevertTicketError(`Ticket ${ticketId} was not found.`, { code: 'not_found' });
+    }
+
+    if (restoredFields.every(field => valuesEqual(current[field], restore[field], field))) {
+      return { result: { noop: true, ticketId }, message: `Ticket ${ticketId} is already restored.` };
+    }
+    const conflicts = restoredFields.filter(field => !valuesEqual(current[field], expect[field], field));
+    if (conflicts.length) {
+      throw new RevertTicketError(
+        `Ticket ${ticketId} has conflicting fields: ${conflicts.join(', ')}. No update was made.`,
+        {
+          code: 'conflict',
+          ticketId,
+          fields: conflicts.map(field => ({ field, expected: expect[field], current: current[field] ?? null })),
+        }
+      );
+    }
+
+    await this.autotaskService.revertTicketFields(ticketId, restore, opts);
+    let verified: boolean | null = null;
+    const receipt = await this.makeReceipt(async () => {
+      const after = await this.readTicketState(ticketId, opts);
+      const fields = {
+        tool: REVERT_TICKET_TOOL,
+        operation: 'update' as const,
+        entity: { type: 'Ticket', id: ticketId },
+        changedFields: restoredFields,
+        warnings: ticketChangeWarnings(restoredFields.filter(field => !valuesEqual(current[field], restore[field], field))),
+      };
+      if (!after) return buildReceipt(fields, 'after_state_unavailable');
+      verified = restoredFields.every(field => valuesEqual(after[field], restore[field], field));
+      if (!verified) return buildReceipt(fields, 'concurrent_change');
+      return buildReceipt(fields, {
+        restore: Object.fromEntries(restoredFields.map(field => [field, current[field]])),
+        expect: restore,
+      });
+    });
+    return {
+      result: { noop: false, ticketId, restoredFields, verified },
+      message: `Successfully restored ticket ${ticketId}`,
+      receipt,
+    };
+  }
+
   /**
    * Dispatch table: maps tool names to handler functions
    */
-  private getDispatchTable(): Map<string, (args: any) => Promise<{ result: any; message: string }>> {
+  private getDispatchTable(): Map<string, (args: any) => Promise<DispatchResult>> {
     const s = this.autotaskService;
-    type H = (args: any) => Promise<{ result: any; message: string }>;
+    type H = (args: any) => Promise<DispatchResult>;
     return new Map<string, H>([
       // Connection
       ['autotask_test_connection', async () => {
@@ -1135,6 +1390,7 @@ export class AutotaskToolHandler {
       }],
       ['autotask_create_ticket', async (a) => {
         const payload = buildTicketPayload(a);
+        assertDueDateNotPast(payload.dueDateTime);
         await this.fillAssignedResourceRole(payload, a.assignedResourceRoleName);
         const id = await s.createTicket(payload);
         return { result: id, message: `Successfully created ticket with ID: ${id}` };
@@ -1143,8 +1399,20 @@ export class AutotaskToolHandler {
         const { ticketId, ...rest } = a;
         const payload = buildTicketPayload(rest);
         await this.fillAssignedResourceRole(payload, rest.assignedResourceRoleName);
+        const before = this.changeReceipts ? await this.readTicketState(ticketId) : null;
         await s.updateTicket(ticketId, payload);
-        return { result: ticketId, message: `Successfully updated ticket ${ticketId}` };
+        const receipt = await this.makeReceipt(() => this.ticketUpdateReceipt(ticketId, payload, before));
+        return { result: ticketId, message: `Successfully updated ticket ${ticketId}`, receipt };
+      }],
+      [REVERT_TICKET_TOOL, async (a) => {
+        try {
+          return await this.revertTicketUpdate(a.ticketId, a.restore, a.expect);
+        } catch (err) {
+          if (err instanceof ZoneDE1RefusedError) {
+            throw new RevertTicketError(err.message, { code: err.code });
+          }
+          throw err;
+        }
       }],
       // Ticket Charges
       ['autotask_get_ticket_charge', async (a) => {
@@ -1489,7 +1757,8 @@ export class AutotaskToolHandler {
         const r = await s.getTicketNote(a.ticketId, a.noteId); return { result: r, message: 'Ticket note retrieved successfully' };
       }],
       ['autotask_search_ticket_notes', async (a) => {
-        const r = await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} ticket notes` };
+        const r = flagInlineOnlyNotes(await s.searchTicketNotes(a.ticketId, { pageSize: a.pageSize }));
+        return { result: r, message: `Found ${r.length} ticket notes` };
       }],
       ['autotask_create_ticket_note', async (a) => {
         if (a.noteType === undefined || a.noteType === null) {
@@ -1498,13 +1767,15 @@ export class AutotaskToolHandler {
         if (a.publish === undefined || a.publish === null) {
           throw new Error('publish is required and security-sensitive (controls client visibility). Picklist values are tenant-specific — call autotask_get_field_info with entityType "TicketNotes" and fieldName "publish" to discover the correct ID.');
         }
-        const id = await s.createTicketNote(a.ticketId, {
-          title: a.title || 'Note',
-          description: a.description,
-          noteType: a.noteType,
-          publish: a.publish
-        });
-        return { result: id, message: `Successfully created ticket note with ID: ${id}` };
+        const payload = { title: a.title || 'Note', description: a.description, noteType: a.noteType, publish: a.publish };
+        const id = await s.createTicketNote(a.ticketId, payload);
+        const receipt = await this.makeReceipt(() => buildReceipt({
+          tool: 'autotask_create_ticket_note',
+          operation: 'create',
+          entity: { type: 'TicketNote', id, parentType: 'Ticket', parentId: a.ticketId },
+          changedFields: Object.keys(payload).filter(field => payload[field as keyof typeof payload] !== undefined),
+        }, 'notification_may_have_sent'));
+        return { result: id, message: `Successfully created ticket note with ID: ${id}`, receipt };
       }],
       // Ticket Checklist Items
       ['autotask_search_ticket_checklist_items', async (a) => {
@@ -1520,12 +1791,15 @@ export class AutotaskToolHandler {
         return { result: id, message: `Successfully created ticket checklist item with ID: ${id}` };
       }],
       ['autotask_update_ticket_checklist_item', async (a) => {
-        await s.updateTicketChecklistItem(a.ticketId, a.itemId, {
-          itemName: a.itemName,
-          isCompleted: a.isCompleted,
-          position: a.position
-        });
-        return { result: a.itemId, message: `Successfully updated ticket checklist item ${a.itemId}` };
+        const payload = { itemName: a.itemName, isCompleted: a.isCompleted, position: a.position };
+        await s.updateTicketChecklistItem(a.ticketId, a.itemId, payload);
+        const receipt = await this.makeReceipt(() => buildReceipt({
+          tool: 'autotask_update_ticket_checklist_item',
+          operation: 'update',
+          entity: { type: 'TicketChecklistItem', id: a.itemId, parentType: 'Ticket', parentId: a.ticketId },
+          changedFields: Object.keys(payload).filter(field => payload[field as keyof typeof payload] !== undefined),
+        }, 'no_expect_guard'));
+        return { result: a.itemId, message: `Successfully updated ticket checklist item ${a.itemId}`, receipt };
       }],
       ['autotask_delete_ticket_checklist_item', async (a) => {
         await s.deleteTicketChecklistItem(a.ticketId, a.itemId);
@@ -1549,7 +1823,29 @@ export class AutotaskToolHandler {
         const r = await s.searchCompanyNotes(a.companyId, { pageSize: a.pageSize }); return { result: r, message: `Found ${r.length} company notes` };
       }],
       ['autotask_create_company_note', async (a) => {
-        const id = await s.createCompanyNote(a.companyId, { title: a.title, description: a.description, actionType: a.actionType });
+        if (a.actionType === undefined || a.actionType === null) {
+          throw new Error('actionType is required. Picklist values are tenant-specific — call autotask_get_field_info with entityType "CompanyNotes" and fieldName "actionType" to discover the correct ID.');
+        }
+        if (a.assignedResourceID === undefined || a.assignedResourceID === null) {
+          throw new Error('assignedResourceID is required — the resource (user) the note is assigned to. Use autotask_search_resources to find the ID.');
+        }
+        for (const field of ['startDateTime', 'endDateTime'] as const) {
+          if (a[field] !== undefined && a[field] !== null && !isIso8601DateTime(a[field])) {
+            throw new Error(`${field} must be an ISO 8601 date-time (e.g. 2026-11-30T14:00:00Z)`);
+          }
+        }
+        const id = await s.createCompanyNote(a.companyId, {
+          title: a.title,
+          description: a.description,
+          // Native CompanyNotes fields are forwarded too, so the service can
+          // let them win over the title/description aliases.
+          ...(a.name !== undefined ? { name: a.name } : {}),
+          ...(a.note !== undefined ? { note: a.note } : {}),
+          actionType: a.actionType,
+          assignedResourceID: a.assignedResourceID,
+          ...(a.startDateTime != null ? { startDateTime: a.startDateTime } : {}),
+          ...(a.endDateTime != null ? { endDateTime: a.endDateTime } : {}),
+        });
         return { result: id, message: `Successfully created company note with ID: ${id}` };
       }],
 
@@ -1754,18 +2050,9 @@ export class AutotaskToolHandler {
         await s.deleteQuoteItem(a.quoteId, a.quoteItemId); return { result: true, message: `Quote item ${a.quoteItemId} deleted successfully` };
       }],
       // Picklist tools
-      ['autotask_list_queues', async () => {
-        const queues = await this.picklistCache.getQueues();
-        return { result: queues.map(q => ({ id: q.value, name: q.label, isActive: q.isActive })), message: `Found ${queues.length} queues` };
-      }],
-      ['autotask_list_ticket_statuses', async () => {
-        const statuses = await this.picklistCache.getTicketStatuses();
-        return { result: statuses.map(s => ({ id: s.value, name: s.label, isActive: s.isActive })), message: `Found ${statuses.length} ticket statuses` };
-      }],
-      ['autotask_list_ticket_priorities', async () => {
-        const priorities = await this.picklistCache.getTicketPriorities();
-        return { result: priorities.map(p => ({ id: p.value, name: p.label, isActive: p.isActive })), message: `Found ${priorities.length} ticket priorities` };
-      }],
+      ['autotask_list_queues', async () => this.listTicketPicklist('queueID', 'queues')],
+      ['autotask_list_ticket_statuses', async () => this.listTicketPicklist('status', 'ticket statuses')],
+      ['autotask_list_ticket_priorities', async () => this.listTicketPicklist('priority', 'ticket priorities')],
       ['autotask_get_field_info', async (a) => {
         // LLMs commonly pass `entity`/`field` instead of `entityType`/`fieldName`
         // (our own picklist error hints phrase it as "entity X and field Y"),
@@ -1785,13 +2072,24 @@ export class AutotaskToolHandler {
           'companynotes': 'CompanyNotes',
         };
         const entityType = entityAliases[rawEntityType.toLowerCase()] || rawEntityType;
-        const fields = await this.picklistCache.getFields(entityType);
+        const { fields, unavailable } = await this.picklistCache.lookupFields(entityType);
+        const httpStatus = unavailable?.status !== undefined ? ` (HTTP ${unavailable.status})` : '';
+        if (unavailable && fields.length === 0) {
+          throw fieldsUnavailableError(`Could not load field info for ${rawEntityType} from Autotask${httpStatus}.`, unavailable);
+        }
+        // A failed refresh serves the last good copy; say so rather than report a clean read.
+        const staleNote = unavailable ? ` (cached copy: refreshing from Autotask failed${httpStatus})` : '';
         if (typeof rawFieldName === 'string' && rawFieldName.length > 0) {
           const field = fields.find(f => f.name?.toLowerCase() === rawFieldName.toLowerCase());
-          return { result: field || null, message: field ? `Field info for ${rawEntityType}.${rawFieldName}` : `Field '${rawFieldName}' not found on ${rawEntityType}` };
+          if (!field && unavailable) {
+            // A null result is rewritten to a generic not-found message, which
+            // would drop the failure; the field may exist in Autotask by now.
+            throw fieldsUnavailableError(`Field '${rawFieldName}' is not in the cached field info for ${rawEntityType}, and refreshing it from Autotask failed${httpStatus}.`, unavailable);
+          }
+          return { result: field || null, message: (field ? `Field info for ${rawEntityType}.${rawFieldName}` : `Field '${rawFieldName}' not found on ${rawEntityType}`) + staleNote };
         }
         const summary = fields.map(f => ({ name: f.name, dataType: f.dataType, isRequired: f.isRequired, isPickList: f.isPickList, isQueryable: f.isQueryable, picklistValueCount: f.picklistValues?.length || 0 }));
-        return { result: summary, message: `Found ${fields.length} fields for ${rawEntityType}` };
+        return { result: summary, message: `Found ${fields.length} fields for ${rawEntityType}${staleNote}` };
       }],
 
       // Billing Items (Approve and Post workflow)
@@ -1942,14 +2240,14 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
-    // Argument names only: values can hold customer PII (names, emails, note text).
+    // Argument names only: values can hold customer PII (names, emails, note text) or revert payloads.
     this.logger.debug(`Calling tool: ${name}`, { argNames: Object.keys(args ?? {}) });
 
     try {
       const handler = this.getDispatchTable().get(name);
       if (!handler) throw new Error(`Unknown tool: ${name}`);
 
-      const { result, message } = await handler(args);
+      const { result, message, receipt } = await handler(args);
 
       // Check for empty/not-found results and return explicit error to prevent hallucination
       const notFoundMsg = this.buildNotFoundMessage(name, args, result);
@@ -1976,7 +2274,7 @@ export class AutotaskToolHandler {
       } else if (Array.isArray(result)) {
         const enhanced = await this.enhanceItems(result);
         responseText = JSON.stringify({ message, data: enhanced });
-      } else if (result && typeof result === 'object' && !Array.isArray(result)) {
+      } else if (dispatchedTool !== REVERT_TICKET_TOOL && result && typeof result === 'object' && !Array.isArray(result)) {
         const enhanced = await this.enhanceItems([result]);
         const data = enhanced[0] || result;
         // MCP Apps: attach the normalized card payload the ui:// ticket card
@@ -2004,12 +2302,21 @@ export class AutotaskToolHandler {
       }
 
       this.logger.debug(`Successfully executed tool: ${name}`);
-      return { content: [{ type: 'text', text: responseText }] };
+      return {
+        content: [{ type: 'text', text: responseText }],
+        ...(this.changeReceipts && receipt ? { _meta: { [RECEIPT_META_KEY]: receipt } } : {}),
+      };
 
     } catch (error) {
+      if (error instanceof RevertTicketError) {
+        return {
+          ...errorToolResult({ error: error.message, tool: dispatchedTool, code: error.details.code }),
+          structuredContent: error.details,
+        };
+      }
       this.logger.error(`Tool execution failed for ${name}:`, error);
       // Surface rate-limit errors with a typed envelope so LLM clients can
-      // distinguish them from generic failures and stop retrying. Issue #91.
+      // distinguish them from generic failures and follow tool-specific retry guidance. Issue #91.
       if (error instanceof AutotaskRateLimitError) {
         return errorToolResult({
           error_type: 'rate_limited',
@@ -2017,7 +2324,9 @@ export class AutotaskToolHandler {
           retry_after_seconds: error.retryAfterSeconds,
           tool: name,
           // Belt-and-suspenders for LLM clients that don't parse error_type.
-          instruction: 'Do not retry this call. Ask the user to narrow the query (e.g. filter by date range, company, or ticket ID) before issuing another Autotask request.',
+          instruction: PICKLIST_LOOKUP_TOOLS.has(name)
+            ? `Wait ${error.retryAfterSeconds} seconds (retry_after_seconds), then retry this call once.`
+            : 'Do not retry this call immediately or in a loop. Wait at least retry_after_seconds before trying again, and ask the user whether to narrow the query (e.g. filter by date range, company, or ticket ID).',
         });
       }
       return errorToolResult({
@@ -2026,6 +2335,19 @@ export class AutotaskToolHandler {
       });
     }
   }
+}
+
+/**
+ * The error for field info that could not be served. A 429 becomes an
+ * AutotaskRateLimitError, so callTool returns its rate_limited result with
+ * the time left before Autotask said to retry.
+ */
+function fieldsUnavailableError(message: string, unavailable: FieldsUnavailable): Error {
+  if (unavailable.rateLimitedUntil !== undefined) {
+    const seconds = Math.max(1, Math.ceil((unavailable.rateLimitedUntil - Date.now()) / 1000));
+    return new AutotaskRateLimitError(`${message} Autotask is rate limiting this integration: wait ${seconds}s before trying again.`, seconds);
+  }
+  return new Error(`${message} Try again shortly.`);
 }
 
 /** Configuration item fields surfaced on a ticket's `configurationItem`. */
