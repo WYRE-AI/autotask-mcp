@@ -2738,6 +2738,10 @@ export const TOOL_DEFINITIONS: McpTool[] = [
           type: 'string',
           description: 'Task start date/time (ISO format)'
         },
+        billingCodeID: {
+          type: 'number',
+          description: 'Work type billing code ID. Autotask requires a work-type billing code when the task has a primary assigned resource.'
+        },
         endDateTime: {
           type: 'string',
           description: 'Task end date/time (ISO format)'
@@ -2795,6 +2799,10 @@ export const TOOL_DEFINITIONS: McpTool[] = [
         startDateTime: {
           type: 'string',
           description: 'Task start date/time (ISO 8601)'
+        },
+        billingCodeID: {
+          type: 'number',
+          description: 'Work type billing code ID. Autotask requires a work-type billing code when the task has a primary assigned resource.'
         },
         endDateTime: {
           type: 'string',

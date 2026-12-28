@@ -145,6 +145,38 @@ function mergeFilterEscapeHatch(
   }
 }
 
+// Writable ticket fields copied into a Zone DE1 PUT fallback so a sparse
+// update does not clear fields the caller did not send.
+const TICKET_PUT_PRESERVE_FIELDS = [
+  'companyID',
+  'companyLocationID',
+  'title',
+  'description',
+  'status',
+  'priority',
+  'assignedResourceID',
+  'assignedResourceRoleID',
+  'contactID',
+  'queueID',
+  'dueDateTime',
+  'ticketCategory',
+  'ticketType',
+  'issueType',
+  'subIssueType',
+  'source',
+  'billingCodeID',
+  'serviceLevelAgreementID',
+  'estimatedHours',
+  'projectID',
+  'ticketAdditionalContacts',
+  'resolution',
+  'configurationItemID',
+  'contractID',
+  'externalID',
+  'purchaseOrderNumber',
+  'userDefinedFields',
+] as const;
+
 export class AutotaskService {
   private http: AutotaskHttpClient | null = null;
   private logger: Logger;
@@ -698,7 +730,13 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       this.logger.debug(`Updating ticket ${id}:`, updates);
-      await http.update('Tickets', id, updates as Record<string, any>);
+      // Zone DE1 answers collection PATCH with 404 and the PUT fallback
+      // replaces the whole record. Read the ticket first and send its current
+      // writable fields with the sparse update, so omitted fields stay put.
+      // An explicit null in updates still wins, which is how the SLA is cleared.
+      await http.update('Tickets', id, updates as Record<string, any>, {
+        preserveFieldsOnPutFallback: TICKET_PUT_PRESERVE_FIELDS,
+      });
       this.logger.info(`Ticket ${id} updated successfully`);
     } catch (error) {
       this.logger.error(`Failed to update ticket ${id}:`, error);

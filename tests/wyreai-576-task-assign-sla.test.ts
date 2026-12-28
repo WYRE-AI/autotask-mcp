@@ -97,6 +97,28 @@ describe('autotask_create_task phase and assignment', () => {
     expect(body).toMatchObject({ phaseID: 77, assignedResourceID: TECH, assignedResourceRoleID: 501, taskType: 1 });
   });
 
+  test('keeps billingCodeID when an explicit assignedResourceRoleID is set', async () => {
+    const { calls } = mockAutotask({ ...oneRole, [`/Projects/${PROJECT}/Tasks`]: () => ({ itemId: TASK }) });
+
+    const result = await handler().callTool('autotask_create_task', {
+      projectID: PROJECT, title: 'Set up VPN', status: 1,
+      assignedResourceID: TECH, assignedResourceRoleID: 501, billingCodeID: 29682801,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const body = find(calls, 'POST', `/Projects/${PROJECT}/Tasks`)!.body;
+    expect(body).toMatchObject({
+      assignedResourceID: TECH, assignedResourceRoleID: 501, billingCodeID: 29682801,
+    });
+  });
+
+  test('advertises billingCodeID on create and update', () => {
+    for (const name of ['autotask_create_task', 'autotask_update_task']) {
+      const props = TOOL_DEFINITIONS.find(t => t.name === name)!.inputSchema.properties;
+      expect(props.billingCodeID.type).toBe('number');
+    }
+  });
+
   test('resolves assignedResourceRoleName and never sends it to Autotask', async () => {
     const { calls } = mockAutotask({ ...twoRoles, [`/Projects/${PROJECT}/Tasks`]: () => ({ itemId: TASK }) });
 
@@ -216,6 +238,55 @@ describe('autotask_update_ticket serviceLevelAgreementID', () => {
     const body = find(calls, 'PATCH', '/Tickets')!.body;
     expect(body).toHaveProperty('serviceLevelAgreementID', null);
     expect(body.dueDateTime).toBe('2026-03-15T17:00:00Z');
+  });
+});
+
+describe('autotask_update_ticket SLA clear on a PATCH 404 PUT fallback', () => {
+  test('merges the current ticket into the PUT and keeps an explicit SLA null', async () => {
+    const calls: Call[] = [];
+    jest.spyOn(global, 'fetch' as any).mockImplementation(async (url: any, init: any) => {
+      const path = String(url).replace(/^.*ATServicesRest\/?(v1\.0)?/, '');
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      calls.push({ path, method, body });
+      if (method === 'PATCH') {
+        return { ok: false, status: 404, headers: { get: () => null }, text: async () => '<html>404</html>' } as unknown as Response;
+      }
+      if (method === 'GET' && path.endsWith('/Tickets/12345')) {
+        return {
+          ok: true, status: 200, headers: { get: () => null },
+          text: async () => JSON.stringify({ item: {
+            id: 12345, title: 'Printer down', status: 1, priority: 2, queueID: 8,
+            billingCodeID: 55, serviceLevelAgreementID: 4, dueDateTime: '2026-03-15T17:00:00Z',
+            description: 'Keep me',
+          } }),
+        } as unknown as Response;
+      }
+      if (method === 'PUT') {
+        return { ok: true, status: 200, headers: { get: () => null }, text: async () => '' } as unknown as Response;
+      }
+      return { ok: false, status: 404, headers: { get: () => null }, text: async () => 'no route' } as unknown as Response;
+    });
+
+    const result = await handler().callTool('autotask_update_ticket', {
+      ticketId: 12345, serviceLevelAgreementID: null,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(calls.map(c => c.method)).toEqual(['PATCH', 'GET', 'PUT']);
+    const put = calls.find(c => c.method === 'PUT')!;
+    expect(put.path).toMatch(/\/Tickets\/12345$/);
+    expect(put.body).toMatchObject({
+      id: 12345,
+      title: 'Printer down',
+      status: 1,
+      priority: 2,
+      queueID: 8,
+      billingCodeID: 55,
+      description: 'Keep me',
+      dueDateTime: '2026-03-15T17:00:00Z',
+      serviceLevelAgreementID: null,
+    });
   });
 });
 

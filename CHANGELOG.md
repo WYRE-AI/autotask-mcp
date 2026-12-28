@@ -2,7 +2,7 @@
 
 ### Added
 
-- **`autotask_update_task`, task phase and role on create, and a nullable ticket SLA** ([WYREAI-576](https://linear.app/wyre-ai/issue/WYREAI-576)). `autotask_create_task` accepts `phaseID` and an assigned resource role (`assignedResourceRoleID` or `assignedResourceRoleName`, or the resource's only active role). New `autotask_update_task` updates status, assignee and role, dates, phase, title, description, and estimated hours; `projectID` is read from the task when omitted. A role-only update resolves the role from the current assignee and does not send that assignee back, so a concurrent reassignment is not overwritten. `autotask_update_ticket` accepts `serviceLevelAgreementID: null` to clear the SLA.
+- **`autotask_update_task`, task phase and role on create, and a nullable ticket SLA** ([WYREAI-576](https://linear.app/wyre-ai/issue/WYREAI-576)). `autotask_create_task` accepts `phaseID` and an assigned resource role (`assignedResourceRoleID` or `assignedResourceRoleName`, or the resource's only active role). New `autotask_update_task` updates status, assignee and role, dates, phase, title, description, and estimated hours; `projectID` is read from the task when omitted. A role-only update resolves the role from the current assignee and does not send that assignee back, so a concurrent reassignment is not overwritten. `billingCodeID` is accepted on task create and update, so an assigned task can include the work-type billing code Autotask requires. `autotask_update_ticket` accepts `serviceLevelAgreementID: null` to clear the SLA. If collection PATCH returns 404 (Zone DE1), the PUT fallback reads the ticket and keeps fields the caller did not send, while an explicit SLA null still clears the SLA.
 
 ### Fixed
 

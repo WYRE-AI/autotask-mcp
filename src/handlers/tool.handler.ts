@@ -168,6 +168,7 @@ const TASK_WRITABLE_FIELDS = [
   'status',
   'assignedResourceID',
   'assignedResourceRoleID',
+  'billingCodeID',
   'phaseID',
   'estimatedHours',
   'taskType',
