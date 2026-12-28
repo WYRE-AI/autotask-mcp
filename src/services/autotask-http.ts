@@ -991,7 +991,11 @@ export class AutotaskHttpClient {
     entity: string,
     id: number,
     body: Record<string, any>,
-    { putFallback = true, ...opts }: AutotaskRequestOptions & { putFallback?: boolean } = {}
+    { putFallback = true, preserveFieldsOnPutFallback, ...opts }: AutotaskRequestOptions & {
+      putFallback?: boolean;
+      /** When set, a 404 PUT fallback first reads the record and copies these fields, then overlays `body`. */
+      preserveFieldsOnPutFallback?: readonly string[];
+    } = {}
   ): Promise<void> {
     try {
       await this.request<void>('PATCH', `/${entity}`, { ...body, id }, opts);
@@ -1000,7 +1004,19 @@ export class AutotaskHttpClient {
         this.logger.debug(
           `Autotask PATCH /${entity} returned 404 (likely Zone DE1) — retrying as PUT /${entity}/${id}`
         );
-        await this.request<void>('PUT', `/${entity}/${id}`, { ...body, id }, opts);
+        let putBody: Record<string, any> = { ...body, id };
+        if (preserveFieldsOnPutFallback) {
+          const current = await this.get<Record<string, any>>(entity, id, opts);
+          if (!current) throw err;
+          const preserved: Record<string, any> = {};
+          for (const field of preserveFieldsOnPutFallback) {
+            if (current[field] !== undefined) preserved[field] = current[field];
+          }
+          // Overlay the sparse update last so an explicit null (for example
+          // clearing serviceLevelAgreementID) is kept.
+          putBody = { ...preserved, ...body, id };
+        }
+        await this.request<void>('PUT', `/${entity}/${id}`, putBody, opts);
         return;
       }
       throw err;
