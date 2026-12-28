@@ -2240,6 +2240,7 @@ export class AutotaskToolHandler {
     // at each of the ~20 individual read sites across this file — every
     // handler below can keep reading whichever key it already used.
     const args = normalizeCompanyIdAlias(rawArgs);
+    const dispatchedTool = name === 'autotask_execute_tool' ? args.toolName : name;
     // Argument names only: values can hold customer PII (names, emails, note text) or revert payloads.
     this.logger.debug(`Calling tool: ${name}`, { argNames: Object.keys(args ?? {}) });
 
