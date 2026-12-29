@@ -15,7 +15,7 @@ import globals from 'globals';
 export default tseslint.config(
   // Replaces the old `ignorePatterns`. A flat-config object with only `ignores`
   // is a global ignore that applies to every other config block.
-  { ignores: ['dist/**', 'node_modules/**', 'coverage/**', '**/*.js'] },
+  { ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'src/vendor/**', '**/*.js'] },
 
   js.configs.recommended,
   ...tseslint.configs.recommended,
