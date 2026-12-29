@@ -31,6 +31,13 @@ export default defineConfig({
 					],
 				},
 				{
+					label: 'Advanced Workflows',
+					items: [
+						{ label: 'Overview', slug: 'advanced-workflows/overview' },
+						{ label: 'Scheduled Ticket Triage', slug: 'advanced-workflows/scheduled-ticket-triage' },
+					],
+				},
+				{
 					label: 'Reference',
 					items: [
 						{ label: 'Tools', slug: 'reference/tools' },
