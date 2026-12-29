@@ -7,7 +7,7 @@
 
 **Give your AI assistant direct access to Autotask.** Search tickets, create time entries, look up companies, manage projects — all through natural language. No more copy-pasting between browser tabs and chat windows.
 
-This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects Claude (or any MCP-compatible AI) to your Autotask PSA environment. Your AI assistant gets 113 tools covering the operations MSP teams use daily: ticket triage, time logging, company lookups, project management, billing review, and more.
+This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that connects Claude (or any MCP-compatible AI) to your Autotask PSA environment. Your AI assistant gets 124 tools covering the operations MSP teams use daily: ticket triage, time logging, company lookups, project management, billing review, and more.
 
 If you run an MSP on Autotask and you're tired of the context-switching tax, this is for you.
 
@@ -56,7 +56,7 @@ See [Installation](#installation) for Docker and from-source methods.
 
 - **🔌 MCP Protocol Compliance**: Full support for MCP resources and tools
 - **🎴 Interactive Ticket Card (MCP Apps)**: `autotask_get_ticket_details` renders as an interactive card in MCP Apps hosts (Claude Desktop/web) with an in-card "Add note" round-trip; neutral theme by default, brandable via `MCP_BRAND_*` env vars. In every host, the text the assistant reads carries the full ticket: description, contact, linked configuration item, custom fields (UDFs), recent notes and the complete record as JSON
-- **🛠️ Comprehensive API Coverage**: 113 tools spanning companies, contacts, tickets, projects, billing items, time entries, notes, attachments, and more
+- **🛠️ Comprehensive API Coverage**: 124 tools spanning companies, contacts, tickets, projects, billing items, time entries, notes, attachments, and more
 - **🔍 Advanced Search**: Powerful search capabilities with filters across all entities
 - **📝 CRUD Operations**: Create, read, update operations for core Autotask entities
 - **🔄 ID-to-Name Mapping**: Automatic resolution of company and resource IDs to human-readable names
@@ -431,7 +431,7 @@ Resources provide read-only access to Autotask data:
 
 ### Tools
 
-The server provides 113 tools for interacting with Autotask:
+The server provides 124 tools for interacting with Autotask:
 
 #### Company Operations
 - `autotask_search_companies` - Search companies with filters
@@ -485,6 +485,15 @@ The server provides 113 tools for interacting with Autotask:
 - `autotask_get_opportunity` / `autotask_search_opportunities` / `autotask_create_opportunity`
 - `autotask_update_opportunity` - Update an opportunity (stage, status, revenue/cost lines, UDFs)
 - `autotask_search_invoices` - Search invoices
+
+#### Product, Service & Bundle Operations
+- `autotask_get_product` / `autotask_search_products` / `autotask_create_product` / `autotask_update_product`
+- `autotask_get_service` / `autotask_search_services` / `autotask_create_service` / `autotask_update_service`
+- `autotask_get_service_bundle` / `autotask_search_service_bundles` / `autotask_create_service_bundle` / `autotask_update_service_bundle` / `autotask_delete_service_bundle`
+- `autotask_search_service_bundle_services` / `autotask_create_service_bundle_service` / `autotask_delete_service_bundle_service` - List, add, and remove the services in a bundle
+- `autotask_search_billing_codes` - Find the billing code a new product, service, or bundle needs
+
+> Autotask has no delete for products and services; retire them with `isActive: false`. Creating or updating services needs an API user with System Administrator level security.
 
 #### Contract Operations
 - `autotask_search_contracts` - Search contracts (name, company, status, type, end-date range)
