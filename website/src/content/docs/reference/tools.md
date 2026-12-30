@@ -3,7 +3,7 @@ title: Tools Reference
 description: Reference for commonly used tools in the Autotask MCP Server.
 ---
 
-The Autotask MCP Server provides 113 tools. This reference lists commonly used tools by entity type.
+The Autotask MCP Server provides 124 tools. This reference lists commonly used tools by entity type.
 
 ## Connection
 
@@ -103,6 +103,24 @@ The Autotask MCP Server provides 113 tools. This reference lists commonly used t
 | `autotask_update_opportunity` | Update an opportunity | `opportunityId` (required), plus any field in the tool schema (stage, status, per-period revenue/cost, UDFs, …) |
 | `autotask_search_contracts` | Search contracts | `companyID` |
 | `autotask_search_invoices` | Search invoices | `companyID` |
+
+## Products, Services, and Bundles
+
+Update tools return the old and new value of each field that changed and list fields Autotask did not apply. If the update is saved but read-back fails, they return `verified: false` with the previous values, the requested values, and the read-back error instead of new values. Autotask has no delete for products and services; retire them with `isActive: false`.
+
+| Tool | Description | Key Parameters |
+|------|-------------|----------------|
+| `autotask_create_product` | Create a product | `name`, `chargeBillingCodeID` (required) |
+| `autotask_update_product` | Update or retire a product | `productId` (required), plus fields to change |
+| `autotask_create_service` | Create a recurring service | `name`, `unitPrice`, `periodType`, `billingCodeID` (required) |
+| `autotask_update_service` | Update or retire a service | `serviceId` (required), plus fields to change |
+| `autotask_create_service_bundle` | Create an empty service bundle | `name`, `periodType`, `billingCodeID` (required) |
+| `autotask_update_service_bundle` | Update a service bundle | `serviceBundleId` (required), plus fields to change |
+| `autotask_delete_service_bundle` | Delete a bundle that is not on a contract or quote | `serviceBundleId` (required) |
+| `autotask_search_service_bundle_services` | List the services in a bundle | `serviceBundleId` (required) |
+| `autotask_create_service_bundle_service` | Add a service to a bundle | `serviceBundleId`, `serviceId` (required) |
+| `autotask_delete_service_bundle_service` | Remove a service from a bundle | `serviceBundleId`, `serviceBundleServiceId` (required) |
+| `autotask_search_billing_codes` | Search billing codes | `searchTerm`, `useType` |
 
 ## Configuration Items
 

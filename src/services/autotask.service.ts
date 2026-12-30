@@ -10,6 +10,9 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { resolveAutotaskApiUrl } from '../utils/config';
 import { AutotaskHttpClient, QueryFilter, isAbortError, type AutotaskRequestOptions } from './autotask-http';
 import {
+  AutotaskServiceBundleService,
+  CatalogEntity,
+  CatalogUpdateResult,
   AutotaskContractService,
   AutotaskContractServiceUnit,
   AutotaskContractServiceBundle,
@@ -2866,6 +2869,131 @@ export class AutotaskService {
   }
 
   // =====================================================
+  // Products / Services / Service Bundles (write)
+  // =====================================================
+
+  async createCatalogItem(entity: CatalogEntity, data: Record<string, any>): Promise<number> {
+    const http = await this.ensureClient();
+    try {
+      const id = await http.create(entity, data);
+      this.logger.info(`${entity} record created with ID: ${id}`);
+      return id;
+    } catch (error) {
+      this.logger.error(`Failed to create ${entity} record:`, error);
+      throw error;
+    }
+  }
+
+  /**
+   * Update a catalog record and report what changed. Autotask silently ignores
+   * some fields (unitCost, when the API user can't see costs), so the record is
+   * read again afterwards. If that read fails the update has still been saved,
+   * so it is reported as unverified rather than thrown.
+   */
+  async updateCatalogItem(entity: CatalogEntity, id: number, updates: Record<string, any>): Promise<CatalogUpdateResult> {
+    const http = await this.ensureClient();
+    const fields = Object.keys(updates);
+    let before: Record<string, any> | null;
+    try {
+      before = await http.get<Record<string, any>>(entity, id);
+      if (!before) throw new Error(`${entity} record ${id} not found. Nothing was changed.`);
+      // No PUT fallback: PUT blanks every field missing from the body.
+      await http.update(entity, id, updates, { putFallback: false });
+      if (entity === 'Services') this.serviceCatalogCache.delete(id);
+      if (entity === 'ServiceBundles') this.bundleCatalogCache.delete(id);
+      this.logger.info(`${entity} record ${id} updated: fields=${fields.join(', ')}`);
+    } catch (error) {
+      this.logger.error(`Failed to update ${entity} record ${id}:`, error);
+      throw error;
+    }
+
+    let after: Record<string, any> | null = null;
+    let readBackError: { status?: number | undefined; message: string } = {
+      message: `${entity} record ${id} not found.`,
+    };
+    try {
+      after = await http.get<Record<string, any>>(entity, id);
+    } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      readBackError = {
+        ...(typeof status === 'number' ? { status } : {}),
+        message: error instanceof Error ? error.message : String(error),
+      };
+      this.logger.warn(`${entity} record ${id} was updated but could not be read back:`, error);
+    }
+    if (!after) {
+      return {
+        id,
+        verified: false,
+        readBackError,
+        before: Object.fromEntries(fields.map(field => [field, before[field] ?? null])),
+        requested: updates,
+      };
+    }
+
+    const result: CatalogUpdateResult = { id, verified: true, changes: [], notApplied: [] };
+    for (const field of fields) {
+      const old = before[field] ?? null;
+      const now = after[field] ?? null;
+      // Autotask returns '' for a cleared text field.
+      const applied = now === updates[field] || ((now ?? '') === '' && (updates[field] ?? '') === '');
+      if (!applied) result.notApplied.push({ field, requested: updates[field], actual: now });
+      if (old !== now) result.changes.push({ field, before: old, after: now });
+    }
+    return result;
+  }
+
+  async deleteServiceBundle(id: number): Promise<void> {
+    const http = await this.ensureClient();
+    try {
+      await http.delete('ServiceBundles', id);
+      this.bundleCatalogCache.delete(id);
+      this.logger.info(`Service bundle ${id} deleted`);
+    } catch (error) {
+      this.logger.error(`Failed to delete service bundle ${id}:`, error);
+      throw error;
+    }
+  }
+
+  async searchServiceBundleServices(options: { serviceBundleID: number; pageSize?: number | undefined }): Promise<AutotaskServiceBundleService[]> {
+    const http = await this.ensureClient();
+    try {
+      return await http.query<AutotaskServiceBundleService>(
+        'ServiceBundleServices',
+        [{ op: 'eq', field: 'serviceBundleID', value: options.serviceBundleID }],
+        { maxRecords: Math.min(options.pageSize || 100, 500) }
+      );
+    } catch (error) {
+      this.logger.error(`Failed to list services in bundle ${options.serviceBundleID}:`, error);
+      throw error;
+    }
+  }
+
+  /** Create and delete exist only on the /ServiceBundles/{id}/Services child route. */
+  async createServiceBundleService(serviceBundleID: number, serviceID: number): Promise<number> {
+    const http = await this.ensureClient();
+    try {
+      const id = await http.childCreate('ServiceBundles', serviceBundleID, 'Services', { serviceBundleID, serviceID });
+      this.bundleCatalogCache.delete(serviceBundleID);
+      return id;
+    } catch (error) {
+      this.logger.error(`Failed to add service ${serviceID} to bundle ${serviceBundleID}:`, error);
+      throw error;
+    }
+  }
+
+  async deleteServiceBundleService(serviceBundleID: number, id: number): Promise<void> {
+    const http = await this.ensureClient();
+    try {
+      await http.childDelete('ServiceBundles', serviceBundleID, 'Services', id);
+      this.bundleCatalogCache.delete(serviceBundleID);
+    } catch (error) {
+      this.logger.error(`Failed to remove row ${id} from bundle ${serviceBundleID}:`, error);
+      throw error;
+    }
+  }
+
+  // =====================================================
   // Quote Items (child of Quotes for create/delete)
   // =====================================================
 
@@ -3352,14 +3480,17 @@ export class AutotaskService {
     }
   }
 
-  async searchBillingCodes(_options: AutotaskQueryOptionsExtended = {}): Promise<AutotaskBillingCode[]> {
+  async searchBillingCodes(
+    options: { searchTerm?: string | undefined; useType?: number | undefined; isActive?: boolean | undefined; pageSize?: number | undefined } = {}
+  ): Promise<AutotaskBillingCode[]> {
     const http = await this.ensureClient();
     try {
-      return await http.query<AutotaskBillingCode>(
-        'BillingCodes',
-        [{ op: 'eq', field: 'isActive', value: true }],
-        { maxRecords: 500 }
-      );
+      const filters: QueryFilter[] = [{ op: 'eq', field: 'isActive', value: options.isActive ?? true }];
+      if (options.searchTerm) filters.push({ op: 'contains', field: 'name', value: options.searchTerm });
+      if (options.useType !== undefined) filters.push({ op: 'eq', field: 'useType', value: options.useType });
+      return await http.query<AutotaskBillingCode>('BillingCodes', filters, {
+        maxRecords: Math.min(options.pageSize || 500, 500),
+      });
     } catch (error) {
       this.logger.error('Failed to search billing codes:', error);
       throw error;

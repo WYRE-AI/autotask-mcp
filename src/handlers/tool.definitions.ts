@@ -3,6 +3,7 @@
 
 import { McpTool } from './tool.handler.js';
 import { TICKET_CARD_META } from './card.builder.js';
+import { CATALOG_WRITE_TOOLS } from './catalog.tools.js';
 
 // Contract shell fields shared by autotask_create_contract and
 // autotask_create_contracts_bulk (issue #237). Field names match the
@@ -2229,6 +2230,9 @@ export const TOOL_DEFINITIONS: McpTool[] = [
     }
   },
 
+  // Product, service and service bundle write tools, billing code lookup
+  ...CATALOG_WRITE_TOOLS,
+
   // Quote Item tools
   {
     name: 'autotask_get_quote_item',
@@ -3600,8 +3604,8 @@ export const TOOL_CATEGORIES: Record<string, { description: string; tools: strin
     tools: ['autotask_get_quote', 'autotask_search_quotes', 'autotask_create_quote', 'autotask_get_quote_item', 'autotask_search_quote_items', 'autotask_create_quote_item', 'autotask_update_quote_item', 'autotask_delete_quote_item', 'autotask_get_opportunity', 'autotask_search_opportunities', 'autotask_create_opportunity', 'autotask_update_opportunity', 'autotask_search_invoices', 'autotask_search_contracts', 'autotask_get_contract', 'autotask_list_expiring_contracts', 'autotask_search_contract_services', 'autotask_search_contract_service_units', 'autotask_search_contract_service_bundles', 'autotask_search_contract_service_bundle_units', 'autotask_get_contract_recurring_lines', 'autotask_create_contract', 'autotask_create_contracts_bulk', 'autotask_update_contract', 'autotask_create_contract_service', 'autotask_update_contract_service']
   },
   products_and_services: {
-    description: 'Products, services, and service bundles catalog',
-    tools: ['autotask_get_product', 'autotask_search_products', 'autotask_get_service', 'autotask_search_services', 'autotask_get_service_bundle', 'autotask_search_service_bundles']
+    description: 'Search, create, and update products, services, and service bundles; billing code lookup',
+    tools: ['autotask_get_product', 'autotask_search_products', 'autotask_get_service', 'autotask_search_services', 'autotask_get_service_bundle', 'autotask_search_service_bundles', ...CATALOG_WRITE_TOOLS.map(t => t.name)]
   },
   resources: {
     description: 'Search for Autotask resources (technicians/staff)',

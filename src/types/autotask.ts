@@ -501,6 +501,25 @@ export interface AutotaskServiceBundle {
   [key: string]: any;
 }
 
+/** A service's membership in a service bundle. */
+export interface AutotaskServiceBundleService {
+  id?: number;
+  serviceBundleID?: number;
+  serviceID?: number;
+}
+
+export type CatalogEntity = 'Products' | 'Services' | 'ServiceBundles';
+
+export type CatalogUpdateResult =
+  | {
+      id: number;
+      verified: true;
+      changes: Array<{ field: string; before: unknown; after: unknown }>;
+      notApplied: Array<{ field: string; requested: unknown; actual: unknown }>;
+    }
+  /** Saved, but the record could not be read back to confirm the new values. */
+  | { id: number; verified: false; before: Record<string, unknown>; requested: Record<string, unknown>; readBackError?: { status?: number | undefined; message: string } };
+
 export interface AutotaskQuoteItem {
   id?: number;
   quoteID?: number;

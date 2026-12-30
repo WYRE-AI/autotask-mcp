@@ -3,6 +3,7 @@ import { Server } from "@modelcontextprotocol/server";
 // Autotask Tool Handler
 // Handles MCP tool calls for Autotask operations (search, create, update)
 import { AutotaskService } from '../services/autotask.service.js';
+import type { CatalogEntity } from '../types/autotask.js';
 import { AutotaskRateLimitError, ZoneDE1RefusedError, type AutotaskRequestOptions } from '../services/autotask-http.js';
 import { FieldsUnavailable, PicklistCache, PicklistValue } from '../services/picklist.cache.js';
 import { Logger } from '../utils/logger.js';
@@ -10,6 +11,7 @@ import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '.
 import { MappingService } from '../utils/mapping.service.js';
 import { mapWithConcurrency } from '../utils/concurrency.js';
 import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
+import { catalogFields, requireId } from './catalog.tools.js';
 import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
 import { vendorStatus } from '../utils/vendor-error.js';
 import { buildTicketSearchParams } from './intent-router.js';
@@ -963,6 +965,41 @@ export class AutotaskToolHandler {
       };
     }
 
+    // Quoted text names an item. A read verb before any write verb keeps the intent a search.
+    const catalogAction = intent.replace(/"[^"]*"|`[^`]*`|“[^”]*”|(^|\s)'[^']*'/g, ' ');
+    const readAt = catalogAction.search(/\b(?:find|search|list|show|get|look ?up|lookup|view|which|what)\b/);
+    const writeAt = catalogAction.search(/\b(?:create|add|new|update|edit|change|rename|retire|deactivate)\b/);
+    const isRead = readAt >= 0 && (writeAt < 0 || readAt < writeAt);
+    const isCreate = !isRead && /\b(?:create|add|new)\b/.test(catalogAction);
+    const isUpdate = !isRead && /\b(?:update|edit|change|rename|retire|deactivate)\b/.test(catalogAction);
+
+    if (/\bbilling codes?\b/.test(intent) && !isCreate && !isUpdate) {
+      return {
+        suggestedTool: 'autotask_search_billing_codes',
+        suggestedParams: {},
+        description: 'Search billing codes',
+        requiredParams: [],
+      };
+    }
+
+    // Product/service catalog writes
+    const catalogNoun = /\bbundle\b/.test(intent) ? 'service_bundle'
+      : /\bservice\b/.test(intent) ? 'service'
+      : /\bproduct\b/.test(intent) ? 'product' : null;
+    // Service calls (dispatching) are not catalog services.
+    if (catalogNoun && (isCreate || isUpdate) && !/\bservice calls?\b/.test(intent)) {
+      const addToBundle = /\bservice\b.*\bto\b.*\bbundle\b/.test(intent) && isCreate;
+      const suggestedTool = addToBundle
+        ? 'autotask_create_service_bundle_service'
+        : `autotask_${isUpdate ? 'update' : 'create'}_${catalogNoun}`;
+      return {
+        suggestedTool,
+        suggestedParams: {},
+        description: `${addToBundle ? 'Add a service to a bundle' : `${isUpdate ? 'Update' : 'Create'} a catalog ${catalogNoun.replace('_', ' ')}`}`,
+        requiredParams: TOOL_DEFINITIONS.find(t => t.name === suggestedTool)?.inputSchema.required ?? [],
+      };
+    }
+
     // Product/service catalog
     if (/\b(?:product|service|bundle|catalog)\b/.test(intent)) {
       if (/\b(?:bundle)\b/.test(intent)) {
@@ -1296,6 +1333,23 @@ export class AutotaskToolHandler {
   private getDispatchTable(): Map<string, (args: any) => Promise<DispatchResult>> {
     const s = this.autotaskService;
     type H = (args: any) => Promise<DispatchResult>;
+    const updateCatalog = async (tool: string, entity: CatalogEntity, idArg: string, args: Record<string, any>): Promise<DispatchResult> => {
+      const id = requireId(args, idArg);
+      const r = await s.updateCatalogItem(entity, id, catalogFields(tool, args, idArg));
+      const label = `${idArg} ${id}`;
+      if (!r.verified) {
+        const status = r.readBackError?.status;
+        const reason = status !== undefined ? ` (HTTP ${status})` : r.readBackError ? ` (${r.readBackError.message})` : '';
+        return { result: r, message: `Update of ${label} was saved, but the record could not be read back to confirm the new values${reason}.` };
+      }
+      const ignored = r.notApplied.map(f => f.field);
+      return {
+        result: r,
+        message: ignored.length > 0
+          ? `Update of ${label} was accepted, but Autotask did not apply as requested: ${ignored.join(', ')}. Compare requested and actual.`
+          : `Successfully updated ${label}`,
+      };
+    };
     return new Map<string, H>([
       // Connection
       ['autotask_test_connection', async () => {
@@ -2029,6 +2083,55 @@ export class AutotaskToolHandler {
         return { result: r, message: `Found ${r.length} service bundles` };
       }],
 
+      // Catalog writes
+      ['autotask_create_product', async (a) => {
+        const fields = catalogFields('autotask_create_product', a);
+        const id = await s.createCatalogItem('Products', { ...fields, isActive: fields.isActive ?? true, isSerialized: fields.isSerialized ?? false });
+        return { result: id, message: `Successfully created product with ID: ${id}` };
+      }],
+      ['autotask_update_product', async (a) => updateCatalog('autotask_update_product', 'Products', 'productId', a)],
+      ['autotask_create_service', async (a) => {
+        const id = await s.createCatalogItem('Services', catalogFields('autotask_create_service', a));
+        return { result: id, message: `Successfully created service with ID: ${id}` };
+      }],
+      ['autotask_update_service', async (a) => updateCatalog('autotask_update_service', 'Services', 'serviceId', a)],
+      ['autotask_create_service_bundle', async (a) => {
+        const id = await s.createCatalogItem('ServiceBundles', catalogFields('autotask_create_service_bundle', a));
+        return { result: id, message: `Successfully created service bundle with ID: ${id}. It is empty until services are added.` };
+      }],
+      ['autotask_update_service_bundle', async (a) => updateCatalog('autotask_update_service_bundle', 'ServiceBundles', 'serviceBundleId', a)],
+      ['autotask_delete_service_bundle', async (a) => {
+        const id = requireId(a, 'serviceBundleId');
+        await s.deleteServiceBundle(id); return { result: true, message: `Service bundle ${id} deleted successfully` };
+      }],
+      ['autotask_search_service_bundle_services', async (a) => {
+        const serviceBundleID = requireId(a, 'serviceBundleId');
+        const r = await s.searchServiceBundleServices({ serviceBundleID, pageSize: a.pageSize });
+        // An empty bundle is normal (every new one is); a missing bundle is not.
+        if (r.length === 0 && !(await s.getServiceBundle(serviceBundleID))) {
+          throw new Error(`Service bundle ${serviceBundleID} not found.`);
+        }
+        return { result: r, message: r.length === 0 ? `Service bundle ${serviceBundleID} is empty` : `Found ${r.length} services in bundle ${serviceBundleID}` };
+      }],
+      ['autotask_create_service_bundle_service', async (a) => {
+        const bundleId = requireId(a, 'serviceBundleId');
+        const serviceId = requireId(a, 'serviceId');
+        const id = await s.createServiceBundleService(bundleId, serviceId);
+        return { result: id, message: `Added service ${serviceId} to bundle ${bundleId} (row ID: ${id})` };
+      }],
+      ['autotask_delete_service_bundle_service', async (a) => {
+        const bundleId = requireId(a, 'serviceBundleId');
+        const rowId = requireId(a, 'serviceBundleServiceId');
+        await s.deleteServiceBundleService(bundleId, rowId);
+        return { result: true, message: `Removed row ${rowId} from bundle ${bundleId}` };
+      }],
+      ['autotask_search_billing_codes', async (a) => {
+        const pageSize = Math.min(a.pageSize || 100, 500);
+        const r = await s.searchBillingCodes({ searchTerm: a.searchTerm, useType: a.useType, isActive: a.isActive, pageSize });
+        const more = r.length >= pageSize ? ' (limit reached, there may be more: narrow the search or raise pageSize)' : '';
+        return { result: r, message: `Found ${r.length} billing codes${more}` };
+      }],
+
       // Quote Items
       ['autotask_get_quote_item', async (a) => {
         const r = await s.getQuoteItem(a.quoteItemId); return { result: r, message: 'Quote item retrieved successfully' };
@@ -2220,7 +2323,8 @@ export class AutotaskToolHandler {
     }
 
     // Search tools: result is an empty array
-    const isSearchTool = name.startsWith('autotask_search_') || name === 'autotask_search_tickets';
+    // An empty service bundle is a real answer; its handler reports a missing bundle itself.
+    const isSearchTool = name.startsWith('autotask_search_') && name !== 'autotask_search_service_bundle_services';
     if (isSearchTool && Array.isArray(result) && result.length === 0) {
       const entityLabel = name
         .replace('autotask_search_', '')
