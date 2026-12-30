@@ -85,8 +85,8 @@ export class AutotaskMcpServer {
       /**
        * Honor a per-request X-Impersonation-Resource-Id in env mode. Only safe
        * when the transport authenticates the caller first (the Node HTTP path
-       * requires X-Gateway-S2S). The Cloudflare Worker has no such ingress
-       * check, so it passes false and uses only the env default.
+       * requires X-Gateway-S2S). The Cloudflare Worker passes false and
+       * uses only the env default.
        */
       allowEnvImpersonationHeader?: boolean;
       /**

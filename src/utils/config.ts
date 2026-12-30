@@ -32,6 +32,7 @@ export function getServerVersion(override?: string): string {
 export type TransportType = 'stdio' | 'http';
 export type ChangeReceiptsMode = 'off' | 'header' | 'on';
 export type AuthMode = 'env' | 'gateway';
+export const INVALID_AUTH_MODE = 'Invalid AUTH_MODE: expected "env" or "gateway".';
 
 export interface EnvironmentConfig {
   autotask: {
@@ -185,7 +186,11 @@ export function parseCredentialsFromHeaders(
 export function loadEnvironmentConfig(): EnvironmentConfig {
   // Support both direct env vars and gateway-injected vars
   // Gateway vars (X_API_KEY, etc.) take precedence when in gateway mode
-  const authMode = (process.env.AUTH_MODE as AuthMode) || 'env';
+  const mode = process.env.AUTH_MODE || 'env';
+  if (process.env.MCP_TRANSPORT === 'http' && mode !== 'env' && mode !== 'gateway') {
+    throw new Error(INVALID_AUTH_MODE);
+  }
+  const authMode = mode === 'gateway' ? 'gateway' : 'env';
 
   // getCredentialsFromGateway falls back to AUTOTASK_* env vars internally,
   // so it works for both modes. In env mode, use AUTOTASK_* vars directly.

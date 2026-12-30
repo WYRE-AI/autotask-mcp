@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Env } from '../src/worker.js';
+import { configured, sign } from './worker-signing.js';
 
 const GLOBAL_SCOPE_ERROR = 'Disallowed operation called within global scope';
 
@@ -88,10 +89,11 @@ describe('Cloudflare Worker global scope', () => {
         headers: {
           Accept: 'application/json, text/event-stream',
           'Content-Type': 'application/json',
+          'X-Gateway-S2S': sign(),
           ...headers,
         },
         body: JSON.stringify(body),
-      }), env);
+      }), { ...configured, ...env });
     }
 
     // Start in gateway mode so the memoized MCP factory is built for gateway

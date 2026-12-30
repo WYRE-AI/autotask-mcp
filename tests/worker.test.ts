@@ -5,6 +5,7 @@
 // dual-era serving the Worker uses in production.
 
 import worker, { type Env } from '../src/worker.js';
+import { configured, sign } from './worker-signing.js';
 
 const MCP_HEADERS = {
   Accept: 'application/json, text/event-stream',
@@ -37,10 +38,10 @@ async function mcp(
   return worker.fetch(
     new Request('http://worker.local/mcp', {
       method: 'POST',
-      headers: { ...MCP_HEADERS, ...extraHeaders },
+      headers: { ...MCP_HEADERS, 'X-Gateway-S2S': sign(), ...extraHeaders },
       body: JSON.stringify(body),
     }),
-    env
+    { ...configured, ...env }
   );
 }
 
@@ -61,7 +62,7 @@ describe('Cloudflare Worker entrypoint', () => {
       {}
     );
     expect(res.status).toBe(204);
-    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 
   it('404s unknown paths', async () => {

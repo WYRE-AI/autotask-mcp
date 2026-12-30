@@ -21,14 +21,36 @@ If you run an MSP on Autotask and you're tired of the context-switching tax, thi
 
 [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/WYRE-AI/autotask-mcp/tree/main)
 
-[![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/WYRE-AI/autotask-mcp)
-
 > **Note — no GitHub Packages token required.** Unlike most WYRE MCP servers,
 > `autotask-mcp` does **not** depend on a private `@wyre-ai/*` package on
 > GitHub Packages. Its only WYRE dependency is the `autotask-node` SDK, declared
 > as a git dependency on the **public** `WYRE-AI/autotask-node` repo, which
 > `npm install` resolves anonymously. The DigitalOcean one-click deploy therefore
 > works without any `NODE_AUTH_TOKEN`/`GITHUB_TOKEN` build variable.
+
+## Deployment models
+
+### Behind Conduit (supported)
+
+Conduit runs `autotask-mcp` as a container sidecar and provisions it with its own `CONDUIT_S2S_SECRET`. Behind Conduit, CONDUIT_S2S_SECRET is the per-vendor key Conduit issues, not a shared master secret. The Conduit gateway signs every `/mcp` request with `X-Gateway-S2S`. This is the supported production path.
+
+### Self-hosted Node container (supported, with S2S)
+
+Set `MCP_TRANSPORT=http` and provide a real `CONDUIT_S2S_SECRET`. Use `AUTH_MODE=env` (the default) for Autotask credentials from the environment or `AUTH_MODE=gateway` for per-request credentials. Both modes require a [valid X-Gateway-S2S signature](#x-gateway-s2s-signing) on every `/mcp` request.
+
+The HTTP server refuses to start if the secret is missing, empty or a known placeholder. For local development only, `MCP_ALLOW_INSECURE_DEV=1` allows startup without a usable secret and binds the listener to `127.0.0.1`.
+
+### Self-hosted Cloudflare Worker (not supported for production)
+
+The Worker entry (`src/worker.ts` in `wrangler.json`) requires `CONDUIT_S2S_SECRET` as a Worker secret. In both authentication modes, every `/mcp` request except OPTIONS preflight must carry a valid `X-Gateway-S2S` header signed with that secret. Missing, invalid or expired signatures return 401. Gateway mode also requires `X-API-Key`, `X-API-Secret` and `X-Integration-Code`.
+
+A missing or empty secret returns 503 unless you set `MCP_ALLOW_INSECURE_DEV=1` for local development only. Known placeholders and non-empty secrets shorter than 32 characters after trimming always return 503. The Deploy to Cloudflare button has been removed because the deploy flow does not prompt for the secret.
+
+By default the Worker sends no `Access-Control-Allow-Origin` header. Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins to echo matching origins. With this list configured, every response includes `Vary: Origin`. The `/health` and `/healthz` probes stay open, and OPTIONS preflight returns 204.
+
+### Durable Objects
+
+This repo does not ship a Durable Object entry.
 
 ## Quick Start
 
@@ -302,7 +324,7 @@ Where the resource ID comes from:
 |------|--------|----------|
 | `AUTH_MODE=gateway` | `X-Impersonation-Resource-Id` on that request | None. Resource IDs are tenant-specific, so an env default is never applied to gateway requests. |
 | `AUTH_MODE=env`, HTTP | `X-Impersonation-Resource-Id` on that request | `AUTOTASK_IMPERSONATION_RESOURCE_ID` |
-| `AUTH_MODE=env`, Cloudflare Worker | `AUTOTASK_IMPERSONATION_RESOURCE_ID` only | None. The Worker route has no `X-Gateway-S2S` check, so a caller-supplied header is not honored there. |
+| `AUTH_MODE=env`, Cloudflare Worker | `AUTOTASK_IMPERSONATION_RESOURCE_ID` only | None. The Worker ignores the per-request impersonation header in env mode. |
 | `AUTH_MODE=env`, stdio | `AUTOTASK_IMPERSONATION_RESOURCE_ID` | None |
 
 A per-request value builds a fresh service for that request only, so it never carries over to another request. Values that aren't positive integers are ignored with a warning. If Autotask rejects an impersonated call, the error says which resource was being impersonated and the call is not retried as the API user.
@@ -336,7 +358,7 @@ In gateway mode, Conduit sends the acting user's verified email in `X-Conduit-Ac
 
 Lookups are cached per tenant (API username) and email: matches for 15 minutes, misses for 5 minutes, lookup errors for 1 minute. You can tune this with `AUTOTASK_IMPERSONATION_CACHE_TTL_MS` and `AUTOTASK_IMPERSONATION_MISS_TTL_MS`. Cache keys are SHA-256 hashes, so raw emails are never stored. Lookup outcomes are logged at debug level, without the email.
 
-Both headers (`X-Conduit-Acting-User-Email` and `X-Autotask-Impersonate-Acting-User`) are trusted only because Conduit is the only caller that can pass `X-Gateway-S2S`. Conduit sets the email from the user's verified login and the opt-in from the connection's stored setting, and strips any client-supplied copy. The sidecar ignores it on the Cloudflare Worker (no S2S check) and on an insecure-dev listener. An explicit `X-Impersonation-Resource-Id` always wins and keeps its strict behavior: it applies to every call, and a rejection fails the call.
+Both headers (`X-Conduit-Acting-User-Email` and `X-Autotask-Impersonate-Acting-User`) are trusted only because Conduit is the only caller that can pass `X-Gateway-S2S`. Conduit sets the email from the user's verified login and the opt-in from the connection's stored setting, and strips any client-supplied copy. The Cloudflare Worker and the Node local development listener without a usable secret ignore both headers. An explicit `X-Impersonation-Resource-Id` always wins and keeps its strict behavior: it applies to every call, and a rejection fails the call.
 
 ### X-Gateway-S2S signing
 
@@ -346,7 +368,7 @@ Both headers (`X-Conduit-Acting-User-Email` and `X-Autotask-Impersonate-Acting-U
 
 Without a usable secret the bind address defaults to `127.0.0.1`. A configured secret honors `MCP_HTTP_HOST` (default `0.0.0.0` when that variable is unset, which is what the container image sets). Publish the host port on loopback unless a proxy sits in front.
 
-`/health` stays unauthenticated and does not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
+`/health` is a health check (no credentials required) and does not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
 
 With a usable secret, every `/mcp` request must include:
 
@@ -584,7 +606,7 @@ CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" MCP_TRANSPORT=http MCP_HTTP_PORT=8080 n
 
 The HTTP transport exposes:
 - `POST /mcp` — MCP Streamable HTTP endpoint. Requires `X-Gateway-S2S` when `CONDUIT_S2S_SECRET` is set. See [X-Gateway-S2S signing](#x-gateway-s2s-signing).
-- `GET /health` — Unauthenticated health check (returns `{"status":"ok"}`). Does not read credentials.
+- `GET /health` — Health check (no credentials required) (returns `{"status":"ok"}`). Does not read credentials.
 
 Clients must send requests to `/mcp` with `Accept: application/json, text/event-stream` headers per the MCP Streamable HTTP specification.
 

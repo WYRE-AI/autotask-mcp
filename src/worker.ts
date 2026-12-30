@@ -13,7 +13,12 @@
 // which uses the built-in global `fetch` only (the autotask-node SDK is NOT on
 // the runtime path), so it runs cleanly on workerd with `nodejs_compat`.
 //
-// Credentials are resolved per request, in order:
+// Except for OPTIONS preflight, /mcp requires X-Gateway-S2S signed with
+// CONDUIT_S2S_SECRET in every AUTH_MODE. For local development only,
+// MCP_ALLOW_INSECURE_DEV=1 permits an empty secret. Placeholders always fail.
+// CORS echoes only exact origins listed in CORS_ALLOWED_ORIGINS.
+//
+// Autotask credentials are resolved per request according to AUTH_MODE:
 // 1. Gateway headers (when AUTH_MODE=gateway):
 //    - X-API-Key           (Autotask API username)
 //    - X-API-Secret        (Autotask API secret)
@@ -26,13 +31,15 @@
 //    - AUTOTASK_API_URL (optional)
 //    - AUTOTASK_IMPERSONATION_RESOURCE_ID (optional, env mode only)
 //
-// `tools/list` and `initialize` work without credentials; only `tools/call`
-// requires them.
+// In env mode, `tools/list` and `initialize` work without Autotask credentials.
+// Gateway mode requires Autotask credentials on every MCP request.
 import { createMcpHandler, type McpHttpHandler } from '@modelcontextprotocol/server';
 import { AutotaskMcpServer } from './mcp/server.js';
+import { isUsableConduitS2sSecret, S2S_HEADER, verifyS2sHeader } from './mcp/s2s-verify.js';
 import { Logger } from './utils/logger.js';
 import {
   getServerVersion,
+  INVALID_AUTH_MODE,
   parseCredentialsFromHeaders,
   parseImpersonationResourceId,
   parseChangeReceiptsMode,
@@ -46,30 +53,46 @@ export interface Env {
   AUTOTASK_API_URL?: string;
   AUTOTASK_IMPERSONATION_RESOURCE_ID?: string;
   AUTH_MODE?: string;
+  CONDUIT_S2S_SECRET?: string;
+  MCP_ALLOW_INSECURE_DEV?: string;
+  CORS_ALLOWED_ORIGINS?: string;
   LOG_LEVEL?: string;
   LOG_FORMAT?: string;
   LAZY_LOADING?: string;
   CHANGE_RECEIPTS?: string;
 }
 
+const MIN_S2S_SECRET_LENGTH = 32;
+
 const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key, X-API-Secret, X-Integration-Code, X-API-Url, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts',
+    'Content-Type, Accept, Authorization, X-Gateway-S2S, Mcp-Session-Id, MCP-Protocol-Version, X-API-Key, X-API-Secret, X-Integration-Code, X-API-Url, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts',
   'Access-Control-Expose-Headers': 'Mcp-Session-Id',
 };
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+    headers: { 'Content-Type': 'application/json' },
   });
 }
 
-function withCors(res: Response): Response {
+function withCors(res: Response, request: Request, env: Env): Response {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
+  headers.delete('Access-Control-Allow-Origin');
+  const allowedOrigins = env.CORS_ALLOWED_ORIGINS?.trim();
+  if (allowedOrigins) {
+    const vary = headers.get('Vary')?.split(',');
+    if (!vary?.some((field) => field.trim().toLowerCase() === 'origin')) {
+      headers.append('Vary', 'Origin');
+    }
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== '*' && allowedOrigins.split(',').some((entry) => entry.trim() === origin)) {
+      headers.set('Access-Control-Allow-Origin', origin);
+    }
+  }
   return new Response(res.body, {
     status: res.status,
     statusText: res.statusText,
@@ -140,8 +163,7 @@ let mcpHandler: McpHttpHandler | undefined;
 function getMcpHandler(env: Env): McpHttpHandler {
   if (!mcpHandler) {
     mcpHandler = createMcpHandler(getAppServer(env).requestFactory({
-      // No X-Gateway-S2S check on the Worker route, so a caller-supplied
-      // X-Impersonation-Resource-Id is not honored in env mode here.
+      // Env-mode impersonation on Workers uses only the configured resource ID.
       allowEnvImpersonationHeader: false,
     }), {
       legacy: 'stateless',
@@ -152,55 +174,78 @@ function getMcpHandler(env: Env): McpHttpHandler {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-
-    // CORS preflight
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
-
-    // Shallow, unauthenticated liveness probe.
-    if (url.pathname === '/health' || url.pathname === '/healthz') {
-      return json({
-        status: 'ok',
-        version: getServerVersion(),
-        mcpTransport: 'http',
-        authMode: env.AUTH_MODE === 'gateway' ? 'gateway' : 'env',
-        timestamp: new Date().toISOString(),
-      });
-    }
-
-    if (url.pathname === '/mcp') {
-      const isGatewayMode = (env.AUTH_MODE ?? 'env') === 'gateway';
-
-      if (isGatewayMode) {
-        const parsed = parseCredentialsFromHeaders(
-          Object.fromEntries(request.headers) as Record<
-            string,
-            string | undefined
-          >
-        );
-        if (!parsed.username || !parsed.secret || !parsed.integrationCode) {
-          return json(
-            {
-              error: 'Missing credentials',
-              message:
-                'Gateway mode requires X-API-Key, X-API-Secret, and X-Integration-Code headers',
-              required: ['X-API-Key', 'X-API-Secret', 'X-Integration-Code'],
-              optional: ['X-API-Url', 'X-Impersonation-Resource-Id', 'X-Conduit-Change-Receipts'],
-            },
-            401
-          );
-        }
-      }
-
-      // Dual-era serving; both eras get a fresh factory-built server per
-      // request. The factory reads the gateway credential headers from
-      // ctx.requestInfo, so per-tenant isolation is unchanged.
-      const response = await getMcpHandler(env).fetch(request);
-      return withCors(response);
-    }
-
-    return json({ error: 'Not found', endpoints: ['/mcp', '/health'] }, 404);
+    return withCors(await handleRequest(request, env), request, env);
   },
 };
+
+async function handleRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+
+  // CORS preflight
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204 });
+  }
+
+  // Keep liveness probes open.
+  if (url.pathname === '/health' || url.pathname === '/healthz') {
+    return json({
+      status: 'ok',
+      version: getServerVersion(),
+      mcpTransport: 'http',
+      authMode: env.AUTH_MODE === 'gateway' ? 'gateway' : 'env',
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  if (url.pathname === '/mcp') {
+    const secret = env.CONDUIT_S2S_SECRET?.trim() ?? '';
+    if (
+      (secret.length < MIN_S2S_SECRET_LENGTH || !isUsableConduitS2sSecret(secret)) &&
+      (secret !== '' || env.MCP_ALLOW_INSECURE_DEV !== '1')
+    ) {
+      return json({ error: 'CONDUIT_S2S_SECRET is not configured with a real secret.' }, 503);
+    }
+    if (secret && !verifyS2sHeader(request.headers.get(S2S_HEADER) ?? undefined, secret)) {
+      return json(
+        {
+          error:
+            'Missing or invalid X-Gateway-S2S header: this endpoint only accepts requests signed by the gateway.',
+        },
+        401
+      );
+    }
+
+    const mode = env.AUTH_MODE || 'env';
+    if (mode !== 'env' && mode !== 'gateway') {
+      return json({ error: INVALID_AUTH_MODE }, 400);
+    }
+
+    if (mode === 'gateway') {
+      const parsed = parseCredentialsFromHeaders(
+        Object.fromEntries(request.headers) as Record<
+          string,
+          string | undefined
+        >
+      );
+      if (!parsed.username || !parsed.secret || !parsed.integrationCode) {
+        return json(
+          {
+            error: 'Missing credentials',
+            message:
+              'Gateway mode requires X-API-Key, X-API-Secret, and X-Integration-Code headers',
+            required: ['X-API-Key', 'X-API-Secret', 'X-Integration-Code'],
+            optional: ['X-API-Url', 'X-Impersonation-Resource-Id', 'X-Conduit-Change-Receipts'],
+          },
+          401
+        );
+      }
+    }
+
+    // Dual-era serving; both eras get a fresh factory-built server per
+    // request. The factory reads the gateway credential headers from
+    // ctx.requestInfo, so per-tenant isolation is unchanged.
+    return getMcpHandler(env).fetch(request);
+  }
+
+  return json({ error: 'Not found', endpoints: ['/mcp', '/health'] }, 404);
+}
