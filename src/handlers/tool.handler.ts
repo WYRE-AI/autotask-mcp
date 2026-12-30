@@ -965,6 +965,36 @@ export class AutotaskToolHandler {
       };
     }
 
+    const isCreate = /\b(?:create|add|new)\b/.test(intent);
+    const isUpdate = /\b(?:update|edit|change|rename|retire|deactivate)\b/.test(intent);
+
+    if (/\bbilling codes?\b/.test(intent) && !isCreate && !isUpdate) {
+      return {
+        suggestedTool: 'autotask_search_billing_codes',
+        suggestedParams: {},
+        description: 'Search billing codes',
+        requiredParams: [],
+      };
+    }
+
+    // Product/service catalog writes
+    const catalogNoun = /\bbundle\b/.test(intent) ? 'service_bundle'
+      : /\bservice\b/.test(intent) ? 'service'
+      : /\bproduct\b/.test(intent) ? 'product' : null;
+    // Service calls (dispatching) are not catalog services.
+    if (catalogNoun && (isCreate || isUpdate) && !/\bservice calls?\b/.test(intent)) {
+      const addToBundle = /\bservice\b.*\bto\b.*\bbundle\b/.test(intent) && isCreate;
+      const suggestedTool = addToBundle
+        ? 'autotask_create_service_bundle_service'
+        : `autotask_${isUpdate ? 'update' : 'create'}_${catalogNoun}`;
+      return {
+        suggestedTool,
+        suggestedParams: {},
+        description: `${addToBundle ? 'Add a service to a bundle' : `${isUpdate ? 'Update' : 'Create'} a catalog ${catalogNoun.replace('_', ' ')}`}`,
+        requiredParams: TOOL_DEFINITIONS.find(t => t.name === suggestedTool)?.inputSchema.required ?? [],
+      };
+    }
+
     // Product/service catalog
     if (/\b(?:product|service|bundle|catalog)\b/.test(intent)) {
       if (/\b(?:bundle)\b/.test(intent)) {
@@ -2070,7 +2100,11 @@ export class AutotaskToolHandler {
       ['autotask_search_service_bundle_services', async (a) => {
         const serviceBundleID = requireId(a, 'serviceBundleId');
         const r = await s.searchServiceBundleServices({ serviceBundleID, pageSize: a.pageSize });
-        return { result: r, message: `Found ${r.length} services in bundle ${serviceBundleID}` };
+        // An empty bundle is normal (every new one is); a missing bundle is not.
+        if (r.length === 0 && !(await s.getServiceBundle(serviceBundleID))) {
+          throw new Error(`Service bundle ${serviceBundleID} not found.`);
+        }
+        return { result: r, message: r.length === 0 ? `Service bundle ${serviceBundleID} is empty` : `Found ${r.length} services in bundle ${serviceBundleID}` };
       }],
       ['autotask_create_service_bundle_service', async (a) => {
         const bundleId = requireId(a, 'serviceBundleId');
@@ -2085,8 +2119,10 @@ export class AutotaskToolHandler {
         return { result: true, message: `Removed row ${rowId} from bundle ${bundleId}` };
       }],
       ['autotask_search_billing_codes', async (a) => {
-        const r = await s.searchBillingCodes({ searchTerm: a.searchTerm, useType: a.useType, isActive: a.isActive, pageSize: a.pageSize || 100 });
-        return { result: r, message: `Found ${r.length} billing codes` };
+        const pageSize = Math.min(a.pageSize || 100, 500);
+        const r = await s.searchBillingCodes({ searchTerm: a.searchTerm, useType: a.useType, isActive: a.isActive, pageSize });
+        const more = r.length >= pageSize ? ' (limit reached, there may be more: narrow the search or raise pageSize)' : '';
+        return { result: r, message: `Found ${r.length} billing codes${more}` };
       }],
 
       // Quote Items
@@ -2280,7 +2316,8 @@ export class AutotaskToolHandler {
     }
 
     // Search tools: result is an empty array
-    const isSearchTool = name.startsWith('autotask_search_') || name === 'autotask_search_tickets';
+    // An empty service bundle is a real answer; its handler reports a missing bundle itself.
+    const isSearchTool = name.startsWith('autotask_search_') && name !== 'autotask_search_service_bundle_services';
     if (isSearchTool && Array.isArray(result) && result.length === 0) {
       const entityLabel = name
         .replace('autotask_search_', '')

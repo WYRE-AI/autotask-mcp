@@ -13,6 +13,9 @@ const CONTRACT_PRICES =
   'Autotask does not document whether a catalog price or cost change affects contracts and quotes that already use this item, so confirm price changes with the user first.';
 const UPDATE_RESULT =
   'Send only the fields to change. Returns the old and new value of each field, and lists any field Autotask did not apply.';
+const COST = 'Cost per unit. Autotask may ignore it if the API user cannot see costs.';
+const CREATE_ONCE =
+  'Search first to avoid duplicates. If a create times out or fails with a network error, search again before retrying: the record may exist.';
 const PERIOD_TYPE = (entity: string) =>
   `Billing period picklist ID (e.g. monthly). Look it up with autotask_get_field_info, entityType "${entity}", fieldName "periodType".`;
 const RECURRING_CODE =
@@ -22,7 +25,7 @@ const SERVICE_FIELDS: Properties = {
   name: { type: 'string', maxLength: 150 },
   description: { type: 'string', maxLength: 400 },
   unitPrice: { type: 'number', description: 'Price per unit. May be negative (discount).' },
-  unitCost: { type: 'number', description: 'Cost per unit. Ignored by Autotask if the API user cannot see costs.' },
+  unitCost: { type: 'number', description: COST },
   billingCodeID: { type: 'number', description: RECURRING_CODE },
   isActive: { type: 'boolean', description: RETIRE },
   invoiceDescription: { type: 'string', maxLength: 1000, description: 'Text shown on invoices' },
@@ -56,7 +59,7 @@ const PRODUCT_FIELDS: Properties = {
     description: 'Billing code ID used when the product is charged. Find it with autotask_search_billing_codes, or copy it from a similar product.',
   },
   unitPrice: { type: 'number', description: 'Price per unit' },
-  unitCost: { type: 'number', description: 'Cost per unit' },
+  unitCost: { type: 'number', description: COST },
   msrp: { type: 'number', description: 'Manufacturer suggested retail price' },
   isActive: { type: 'boolean', description: RETIRE },
   isSerialized: { type: 'boolean', description: 'Track by serial number. Cannot be changed while the product has inventory.' },
@@ -96,7 +99,7 @@ const tool = (name: string, description: string, properties: Properties, require
 export const CATALOG_WRITE_TOOLS: McpTool[] = [
   tool(
     'autotask_create_product',
-    'Create a product in the Autotask catalog. Search first to avoid duplicates. isActive defaults to true and isSerialized to false.',
+    'Create a product in the Autotask catalog. isActive defaults to true and isSerialized to false. ' + CREATE_ONCE,
     PRODUCT_FIELDS,
     ['name', 'chargeBillingCodeID']
   ),
@@ -108,7 +111,7 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
   ),
   tool(
     'autotask_create_service',
-    'Create a recurring service in the Autotask catalog (not a service call). Search first to avoid duplicates. periodType cannot be changed later.',
+    'Create a recurring service in the Autotask catalog (not a service call). periodType cannot be changed later. ' + CREATE_ONCE,
     { ...SERVICE_FIELDS, periodType: { type: 'number', description: PERIOD_TYPE('Services') } },
     ['name', 'unitPrice', 'periodType', 'billingCodeID']
   ),
@@ -120,7 +123,7 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
   ),
   tool(
     'autotask_create_service_bundle',
-    'Create a service bundle. It starts empty and cannot be used on contracts or quotes until services are added with autotask_create_service_bundle_service. periodType cannot be changed later.',
+    'Create a service bundle. It starts empty and cannot be used on contracts or quotes until services are added with autotask_create_service_bundle_service. periodType cannot be changed later. ' + CREATE_ONCE,
     { ...BUNDLE_FIELDS, periodType: { type: 'number', description: PERIOD_TYPE('ServiceBundles') } },
     ['name', 'periodType', 'billingCodeID']
   ),
@@ -178,6 +181,18 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
 ];
 
 /**
+ * Clients sometimes send "25" for 25 or "true" for true. Convert those, so the
+ * value sent is the value the read-back is compared with, and refuse the rest.
+ */
+function coerce(key: string, value: unknown, type: string): unknown {
+  if (value === null || typeof value === type) return value;
+  if (type === 'number' && typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
+  if (type === 'boolean' && (value === 'true' || value === 'false')) return value === 'true';
+  if (type === 'string' && typeof value === 'number') return String(value);
+  throw new Error(`${key} must be a ${type}.`);
+}
+
+/**
  * The record fields in a create/update call, checked against the tool's own
  * schema. `idArg` names the argument that holds the record ID, if any.
  */
@@ -189,7 +204,7 @@ export function catalogFields(toolName: string, args: Record<string, any>, idArg
     if (!Object.prototype.hasOwnProperty.call(schema.properties, key)) {
       throw new Error(`${toolName} cannot set "${key}": it is not a writable field for this operation.`);
     }
-    fields[key] = value;
+    fields[key] = coerce(key, value, schema.properties[key].type);
   }
   if (idArg) {
     if (Object.keys(fields).length === 0) throw new Error(`${toolName} needs at least one field to change.`);

@@ -256,3 +256,60 @@ describe('autotask_search_billing_codes', () => {
     ]);
   });
 });
+
+describe('argument types', () => {
+  test('numbers and booleans sent as text are converted, so a saved change is not reported as ignored', async () => {
+    const { calls, call } = setup(item({ id: 5, unitPrice: 10, isActive: true }), ok(), item({ id: 5, unitPrice: 25, isActive: false }));
+    const r = await call('autotask_update_service', { serviceId: '5', unitPrice: '25', isActive: 'false' });
+    expect(calls[1]!.body).toEqual({ id: 5, unitPrice: 25, isActive: false });
+    expect(r.json.data.notApplied).toEqual([]);
+  });
+
+  test.each([['unitPrice', 'abc'], ['unitPrice', ''], ['isActive', 'yes'], ['name', { a: 1 }]])('refuses %s=%j before any request', async (key, value) => {
+    const { calls, call } = setup();
+    const r = await call('autotask_update_service', { serviceId: 5, [key]: value });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain(key);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('empty and truncated lists', () => {
+  test('an empty bundle is a normal answer', async () => {
+    const { call } = setup(ok({ items: [] }), item({ id: 7, name: 'B' }));
+    const r = await call('autotask_search_service_bundle_services', { serviceBundleId: 7 });
+    expect(r.isError).toBe(false);
+    expect(r.json).toMatchObject({ data: [], message: expect.stringMatching(/is empty/) });
+  });
+
+  test('a missing bundle is an error', async () => {
+    const { call } = setup(ok({ items: [] }), ok({ item: null }));
+    const r = await call('autotask_search_service_bundle_services', { serviceBundleId: 7 });
+    expect(r.isError).toBe(true);
+    expect(r.text).toMatch(/Service bundle 7 not found/);
+  });
+
+  test('billing codes say when the limit was reached', async () => {
+    const { call } = setup(ok({ items: [{ id: 1 }, { id: 2 }] }));
+    expect((await call('autotask_search_billing_codes', { pageSize: 2 })).json.message).toMatch(/may be more/);
+  });
+});
+
+describe('autotask_router', () => {
+  test.each([
+    ['create a new product', 'autotask_create_product'],
+    ['update service 12 price', 'autotask_update_service'],
+    ['create a service bundle', 'autotask_create_service_bundle'],
+    ['add service 5 to bundle 7', 'autotask_create_service_bundle_service'],
+    ['search billing codes', 'autotask_search_billing_codes'],
+    ['find a product', 'autotask_search_products'],
+  ])('%s -> %s', async (intent, expected) => {
+    const { call } = setup();
+    expect((await call('autotask_router', { intent })).json.data.suggestedTool).toBe(expected);
+  });
+
+  test('a service call is never routed to a catalog write', async () => {
+    const { call } = setup();
+    expect((await call('autotask_router', { intent: 'create a service call' })).json.data.suggestedTool).not.toBe('autotask_create_service');
+  });
+});
