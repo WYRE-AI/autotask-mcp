@@ -2,6 +2,9 @@
 
 ### Changed
 
+- Node HTTP transport refuses to start when CONDUIT_S2S_SECRET is shorter than 32 characters.
+- Node HTTP transport: replaced the Access-Control-Allow-Origin wildcard with an exact Origin allowlist (CORS_ALLOWED_ORIGINS) and Vary: Origin.
+
 - Require a valid X-Gateway-S2S header on the Cloudflare Workers /mcp route by default; refuse requests when CONDUIT_S2S_SECRET is unset unless MCP_ALLOW_INSECURE_DEV=1. Restrict CORS: no Access-Control-Allow-Origin by default, optional CORS_ALLOWED_ORIGINS allowlist. README: corrected Workers notes, added Deployment models.
 
 ### Added

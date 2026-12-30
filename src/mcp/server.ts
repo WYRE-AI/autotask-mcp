@@ -34,6 +34,8 @@ import {
   resolveHttpListenHost,
 } from './s2s-verify.js';
 
+const MIN_S2S_SECRET_LENGTH = 32;
+
 function readHeader(value: string | string[] | undefined): string | undefined {
   if (typeof value === 'string' && value.length > 0) return value;
   if (Array.isArray(value)) {
@@ -399,10 +401,18 @@ export class AutotaskMcpServer {
    */
   private resolveHttpS2sSecret(): string {
     const trimmed = (process.env.CONDUIT_S2S_SECRET ?? '').trim();
-    if (isUsableConduitS2sSecret(trimmed)) return trimmed;
+    const usable = isUsableConduitS2sSecret(trimmed);
+    const allowDev = process.env.MCP_ALLOW_INSECURE_DEV === '1';
+    if (trimmed && trimmed.length < MIN_S2S_SECRET_LENGTH && (usable || allowDev)) {
+      this.logger.error(
+        `Refusing to start HTTP transport: CONDUIT_S2S_SECRET is shorter than ${MIN_S2S_SECRET_LENGTH} characters.`
+      );
+      process.exit(1);
+    }
+    if (usable) return trimmed;
 
     const placeholder = trimmed.length > 0;
-    if (process.env.MCP_ALLOW_INSECURE_DEV === '1') {
+    if (allowDev) {
       const why = placeholder
         ? 'CONDUIT_S2S_SECRET is a known placeholder'
         : 'CONDUIT_S2S_SECRET is empty';
@@ -463,7 +473,27 @@ export class AutotaskMcpServer {
       onerror: (error) => this.logger.error('MCP node adapter error:', error),
     });
 
+    const origins = process.env.CORS_ALLOWED_ORIGINS?.trim();
+    const allowedOrigins = origins && new Set(origins.split(',').map((entry) => entry.trim()));
+
     this.httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (allowedOrigins) {
+        const vary = String(res.getHeader('Vary') ?? '').split(',');
+        if (!vary.some((field) => field.trim().toLowerCase() === 'origin')) {
+          res.appendHeader('Vary', 'Origin');
+        }
+        const origin = req.headers.origin;
+        if (origin && origin !== '*' && allowedOrigins.has(origin)) {
+          res.setHeader('Access-Control-Allow-Origin', origin);
+        }
+      }
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Accept, Authorization, Mcp-Session-Id, X-API-Key, X-API-Secret, X-Integration-Code, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts'
+      );
+      res.setHeader('Access-Control-Max-Age', '86400');
+
       // Only the path is used, so parse against a fixed base rather than the
       // client-supplied Host header. A target that still cannot be parsed (e.g. "//")
       // must answer 400, never throw out of the listener.
@@ -475,17 +505,6 @@ export class AutotaskMcpServer {
         res.end(JSON.stringify({ error: 'Bad request' }));
         return;
       }
-
-      // CORS headers applied to every response so browser-based MCP clients
-      // (e.g. claude.ai custom connectors) can reach the server. '*' is safe
-      // because credentials are carried via request headers, not cookies.
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, DELETE');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Accept, Authorization, Mcp-Session-Id, X-API-Key, X-API-Secret, X-Integration-Code, X-Impersonation-Resource-Id, X-Conduit-Change-Receipts'
-      );
-      res.setHeader('Access-Control-Max-Age', '86400');
 
       // CORS preflight — respond before routing so every path (including /mcp)
       // answers OPTIONS with 204 and the headers above.

@@ -3,6 +3,7 @@
 // to /mcp; without CORS headers the preflight fails and the connector reports
 // "Couldn't reach the MCP server."
 
+import { sign, secret } from './worker-signing.js';
 import { AutotaskMcpServer } from '../src/mcp/server.js';
 import { Logger } from '../src/utils/logger.js';
 import type { EnvironmentConfig } from '../src/utils/config.js';
@@ -26,39 +27,54 @@ function buildMcpConfig(): McpServerConfig {
   } as McpServerConfig;
 }
 
-// Pick a high port unlikely to collide; Jest runs workers serially within a file.
-function pickPort(): number {
-  return 39000 + Math.floor(Math.random() * 1000);
-}
-
-describe('HTTP transport CORS preflight', () => {
+describe('HTTP transport CORS', () => {
+  const origins = 'https://claude.ai, https://example.com';
   let server: AutotaskMcpServer;
   let port: number;
-  let savedSecret: string | undefined;
-  let savedInsecure: string | undefined;
+  const env = process.env;
 
-  beforeEach(async () => {
-    savedSecret = process.env.CONDUIT_S2S_SECRET;
-    savedInsecure = process.env.MCP_ALLOW_INSECURE_DEV;
-    // Local loopback test. HTTP now refuses to listen without a usable
-    // CONDUIT_S2S_SECRET unless this flag is exactly "1".
-    delete process.env.CONDUIT_S2S_SECRET;
-    process.env.MCP_ALLOW_INSECURE_DEV = '1';
-    port = pickPort();
-    const logger = new Logger('error', 'simple');
-    server = new AutotaskMcpServer(buildMcpConfig(), logger, buildEnvConfig(port));
+  async function start(allowed?: string) {
+    process.env = { ...env, CONDUIT_S2S_SECRET: secret, MCP_HTTP_HOST: '127.0.0.1' };
+    if (allowed === undefined) delete process.env.CORS_ALLOWED_ORIGINS;
+    else process.env.CORS_ALLOWED_ORIGINS = allowed;
+    server = new AutotaskMcpServer(buildMcpConfig(), new Logger('error', 'simple'), buildEnvConfig(0));
     await server.start();
-  });
+    port = server.boundHttpAddress()!.port;
+  }
 
   afterEach(async () => {
+    process.env = env;
     await server.stop();
-    if (savedSecret === undefined) delete process.env.CONDUIT_S2S_SECRET;
-    else process.env.CONDUIT_S2S_SECRET = savedSecret;
-    if (savedInsecure === undefined) delete process.env.MCP_ALLOW_INSECURE_DEV;
-    else process.env.MCP_ALLOW_INSECURE_DEV = savedInsecure;
+  });
+
+  it.each([
+    [undefined, 'https://claude.ai', null],
+    ['  ', 'https://claude.ai', null],
+    [origins, 'https://example.com', 'https://example.com'],
+    [origins, 'https://evil.example', null],
+    [origins, 'https://CLAUDE.ai', null],
+    ['*', '*', null],
+    ['*', 'https://claude.ai', null],
+  ] as const)('checks allowlist %s against Origin %s', async (allowed, origin, expected) => {
+    await start(allowed);
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: { Origin: origin } });
+    expect(res.headers.get('access-control-allow-origin')).toBe(expected);
+    expect(res.headers.get('vary')).toBe(allowed?.trim() ? 'Origin' : null);
+  });
+
+  it('echoes an allowed origin on a 401', async () => {
+    await start(origins);
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { Origin: 'https://claude.ai' },
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('access-control-allow-origin')).toBe('https://claude.ai');
+    expect(res.headers.get('vary')).toContain('Origin');
   });
 
   it('responds 204 with CORS headers to OPTIONS /mcp from claude.ai origin', async () => {
+    await start(origins);
     const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: 'OPTIONS',
       headers: {
@@ -71,7 +87,8 @@ describe('HTTP transport CORS preflight', () => {
     expect(res.status).toBe(204);
 
     const allowOrigin = res.headers.get('access-control-allow-origin');
-    expect(allowOrigin === '*' || allowOrigin === 'https://claude.ai').toBe(true);
+    expect(allowOrigin).toBe('https://claude.ai');
+    expect(res.headers.get('vary')).toContain('Origin');
 
     const allowMethods = (res.headers.get('access-control-allow-methods') || '').toUpperCase();
     expect(allowMethods).toContain('POST');
@@ -82,9 +99,11 @@ describe('HTTP transport CORS preflight', () => {
   });
 
   it('includes CORS headers on POST /mcp responses', async () => {
+    await start(origins);
     const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: 'POST',
       headers: {
+        'X-Gateway-S2S': sign(),
         'Content-Type': 'application/json',
         Accept: 'application/json, text/event-stream',
         Origin: 'https://claude.ai',
@@ -101,15 +120,20 @@ describe('HTTP transport CORS preflight', () => {
       }),
     });
 
+    expect(res.status).toBe(200);
     // Regardless of the JSON-RPC payload outcome, the CORS header must be present
     // so the browser surfaces the response to the client.
     const allowOrigin = res.headers.get('access-control-allow-origin');
-    expect(allowOrigin === '*' || allowOrigin === 'https://claude.ai').toBe(true);
+    expect(allowOrigin).toBe('https://claude.ai');
+    expect(res.headers.get('vary')).toContain('Origin');
   });
 
   it('does not break /health', async () => {
+    await start(origins);
     const res = await fetch(`http://127.0.0.1:${port}/health`);
     expect(res.status).toBe(200);
+    expect(res.headers.get('access-control-allow-origin')).toBeNull();
+    expect(res.headers.get('vary')).toContain('Origin');
     const body = (await res.json()) as { status: string; mcpTransport: string };
     expect(body.status).toBe('ok');
     expect(body.mcpTransport).toBe('http');
