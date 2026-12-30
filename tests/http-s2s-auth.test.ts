@@ -222,6 +222,22 @@ describe('HTTP startup', () => {
     });
   });
 
+  it.each([false, true])('refuses a trimmed 31-character secret (dev mode %s)', async (dev) => {
+    const short = 'x'.repeat(31);
+    process.env.CONDUIT_S2S_SECRET = ` ${short} `;
+    if (dev) process.env.MCP_ALLOW_INSECURE_DEV = '1';
+    await expectRefusal((text) => {
+      expect(text).toContain('shorter than 32 characters');
+      expect(text).not.toContain(short);
+    });
+  });
+
+  it('starts with a 32-character secret', async () => {
+    process.env.CONDUIT_S2S_SECRET = 'x'.repeat(32);
+    const server = await listen('127.0.0.1');
+    await server.close();
+  });
+
   it('still refuses when MCP_ALLOW_INSECURE_DEV is not exactly 1', async () => {
     process.env.MCP_ALLOW_INSECURE_DEV = 'true';
     await expectRefusal((text) => {

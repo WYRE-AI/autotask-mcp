@@ -38,7 +38,9 @@ Conduit runs `autotask-mcp` as a container sidecar and provisions it with its ow
 
 Set `MCP_TRANSPORT=http` and provide a real `CONDUIT_S2S_SECRET`. Use `AUTH_MODE=env` (the default) for Autotask credentials from the environment or `AUTH_MODE=gateway` for per-request credentials. Both modes require a [valid X-Gateway-S2S signature](#x-gateway-s2s-signing) on every `/mcp` request.
 
-The HTTP server refuses to start if the secret is missing, empty or a known placeholder. For local development only, `MCP_ALLOW_INSECURE_DEV=1` allows startup without a usable secret and binds the listener to `127.0.0.1`.
+The HTTP server rejects missing, empty and known placeholder secrets by default. For local development only, `MCP_ALLOW_INSECURE_DEV=1` allows startup without a secret and binds the listener to `127.0.0.1`. Any non-empty secret must be at least 32 characters after trimming, even in development.
+
+By default, Node HTTP sends no `Access-Control-Allow-Origin` header. Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact browser origins, such as `https://claude.ai, https://example.com`. The server trims each entry, echoes only case-sensitive matches and adds `Vary: Origin` to every response when the list is configured. Wildcards are ignored.
 
 ### Self-hosted Cloudflare Worker (not supported for production)
 
@@ -158,7 +160,7 @@ claude mcp add autotask-mcp \
 docker run -d \
   --name autotask-mcp \
   -p 127.0.0.1:8080:8080 \
-  -e CONDUIT_S2S_SECRET="your-real-s2s-secret" \
+  -e CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
   -e AUTOTASK_USERNAME="your-user@company.com" \
   -e AUTOTASK_SECRET="your-secret" \
   -e AUTOTASK_INTEGRATION_CODE="your-code" \
@@ -169,7 +171,7 @@ docker run -d \
 curl http://127.0.0.1:8080/health
 ```
 
-The HTTP server refuses to start when `CONDUIT_S2S_SECRET` is empty or a known placeholder. Clients connect to `http://127.0.0.1:8080/mcp` using MCP Streamable HTTP transport and must send `X-Gateway-S2S`. See [X-Gateway-S2S signing](#x-gateway-s2s-signing).
+The HTTP server refuses to start when `CONDUIT_S2S_SECRET` is empty, a known placeholder or shorter than 32 characters after trimming. Clients connect to `http://127.0.0.1:8080/mcp` using MCP Streamable HTTP transport and must send `X-Gateway-S2S`. See [X-Gateway-S2S signing](#x-gateway-s2s-signing).
 
 **Gateway Mode (for MCP Gateway deployments):**
 
@@ -179,7 +181,7 @@ When deploying behind an MCP Gateway that injects credentials via HTTP headers. 
 docker run -d \
   --name autotask-mcp \
   -p 127.0.0.1:8080:8080 \
-  -e CONDUIT_S2S_SECRET="your-real-s2s-secret" \
+  -e CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" \
   -e AUTH_MODE=gateway \
   --restart unless-stopped \
   ghcr.io/wyre-ai/autotask-mcp:latest
@@ -362,9 +364,9 @@ Both headers (`X-Conduit-Acting-User-Email` and `X-Autotask-Impersonate-Acting-U
 
 ### X-Gateway-S2S signing
 
-`MCP_TRANSPORT=http` refuses to start unless `CONDUIT_S2S_SECRET` is a real secret. Empty values and known placeholders are rejected, including `changeme`, `placeholder`, `your-s2s-secret`, `secret`, `password`, `test`, and any value that is only an unresolved `${...}` template. The process logs an error and exits non-zero. It never prints the secret.
+`MCP_TRANSPORT=http` refuses to start unless `CONDUIT_S2S_SECRET` is a real secret of at least 32 characters after trimming. Empty values and known placeholders are rejected, including `changeme`, `placeholder`, `your-s2s-secret`, `secret`, `password`, `test`, and any value that is only an unresolved `${...}` template. The process logs an error and exits non-zero. It never prints the secret.
 
-`MCP_ALLOW_INSECURE_DEV=1` is the local-only escape hatch. The process logs a warning, does not check `X-Gateway-S2S`, and listens on `127.0.0.1` only. A non-loopback `MCP_HTTP_HOST` (including `0.0.0.0`, `localhost`, and `::1`) is ignored in that mode and the override is logged.
+`MCP_ALLOW_INSECURE_DEV=1` is the local-only escape hatch for an omitted secret. It cannot bypass the minimum length for a non-empty secret. The process logs a warning, does not check `X-Gateway-S2S`, and listens on `127.0.0.1` only. A non-loopback `MCP_HTTP_HOST` (including `0.0.0.0`, `localhost`, and `::1`) is ignored in that mode and the override is logged.
 
 Without a usable secret the bind address defaults to `127.0.0.1`. A configured secret honors `MCP_HTTP_HOST` (default `0.0.0.0` when that variable is unset, which is what the container image sets). Publish the host port on loopback unless a proxy sits in front.
 
@@ -774,7 +776,7 @@ npm test -- tests/autotask-service.test.ts
 | `MCP_TRANSPORT` | ❌ | `stdio` | Transport type (`stdio` or `http`) |
 | `MCP_HTTP_PORT` | ❌ | `8080` | HTTP transport port |
 | `MCP_HTTP_HOST` | ❌ | `0.0.0.0` when a secret is set; `127.0.0.1` without one | HTTP bind address. A configured `CONDUIT_S2S_SECRET` honors this variable. `MCP_ALLOW_INSECURE_DEV=1` forces `127.0.0.1`. |
-| `CONDUIT_S2S_SECRET` | Yes for HTTP | — | Service-to-service secret for `X-Gateway-S2S`. HTTP exits if this is empty or a known placeholder. Never commit a real value. |
+| `CONDUIT_S2S_SECRET` | Yes for HTTP | — | Service-to-service secret for `X-Gateway-S2S`. HTTP exits if this is empty, a known placeholder or shorter than 32 characters after trimming. Never commit a real value. |
 | `MCP_ALLOW_INSECURE_DEV` | ❌ | unset | Set to exactly `1` for local HTTP without a usable secret. Logs a warning, skips `X-Gateway-S2S`, and listens on `127.0.0.1` only. |
 | `LOG_LEVEL` | ❌ | `info` | Logging level |
 | `LOG_FORMAT` | ❌ | `simple` | Log output format |
