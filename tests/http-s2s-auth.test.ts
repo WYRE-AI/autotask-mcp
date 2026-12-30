@@ -8,12 +8,13 @@
  * not fall back to AUTOTASK_* baked into the server config.
  */
 
+import { spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { AutotaskMcpServer } from '../src/mcp/server.js';
 import { Logger } from '../src/utils/logger.js';
-import type { EnvironmentConfig } from '../src/utils/config.js';
+import { loadEnvironmentConfig, type EnvironmentConfig } from '../src/utils/config.js';
 
-const S2S_SECRET = 's2s-do-not-log-7f3a';
+const S2S_SECRET = 's2s-do-not-log-7f3a-local-test-signing-key';
 const ENV_USERNAME = 'env-user-must-not-be-used@example.com';
 const ENV_SECRET = 'env-secret-must-not-be-used';
 const ENV_CODE = 'env-integration-code-must-not-be-used';
@@ -24,6 +25,7 @@ const ENV_KEYS = [
   'MCP_ALLOW_INSECURE_DEV',
   'MCP_HTTP_HOST',
   'AUTH_MODE',
+  'MCP_TRANSPORT',
   'AUTOTASK_USERNAME',
   'AUTOTASK_SECRET',
   'AUTOTASK_INTEGRATION_CODE',
@@ -162,6 +164,22 @@ beforeEach(() => {
 });
 
 describe('HTTP startup', () => {
+  it.each(['other', 'basic'])('exits with an error for AUTH_MODE=%j', (mode) => {
+    const result = spawnSync(process.execPath, ['dist/index.js'], {
+      env: { ...process.env, MCP_TRANSPORT: 'http', AUTH_MODE: mode, CONDUIT_S2S_SECRET: S2S_SECRET },
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Invalid AUTH_MODE: expected "env" or "gateway".');
+  });
+
+  it.each([undefined, 'env', 'gateway'])('loads HTTP configuration with AUTH_MODE=%s', (mode) => {
+    process.env.MCP_TRANSPORT = 'http';
+    if (mode !== undefined) process.env.AUTH_MODE = mode;
+    expect(loadEnvironmentConfig().auth?.mode).toBe(mode ?? 'env');
+  });
+
   async function expectRefusal(assertLog: (text: string) => void): Promise<void> {
     const logs = captureStderr();
     const exitSpy = jest.spyOn(process, 'exit').mockImplementation(((code?: number) => {
@@ -298,7 +316,7 @@ describe('HTTP /mcp authentication', () => {
       const invalid = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
         method: 'POST',
         headers: mcpHeaders({
-          'x-gateway-s2s': mintS2sHeader('wrong-secret'),
+          'x-gateway-s2s': mintS2sHeader('w'.repeat(32)),
           'x-api-key': 'header-user',
           'x-api-secret': 'header-secret',
           'x-integration-code': 'header-code',

@@ -40,6 +40,27 @@ describe('Worker gateway signing', () => {
     expect(placeholder.status).toBe(503);
   });
 
+  it.each(['0', '1'])('rejects a 31-character secret with dev flag %s', async (flag) => {
+    const key = 'a'.repeat(31);
+    const res = await post({ CONDUIT_S2S_SECRET: key, MCP_ALLOW_INSECURE_DEV: flag }, sign(key));
+    expect(res.status).toBe(503);
+  });
+
+  it.each([undefined, '', 'env'])('serves a signed request with a 32-character key and AUTH_MODE=%s', async (mode) => {
+    const key = 'a'.repeat(32);
+    const env = mode === undefined ? {} : { AUTH_MODE: mode };
+    expect((await post({ ...env, CONDUIT_S2S_SECRET: key }, sign(key))).status).toBe(200);
+  });
+
+  it('rejects an unknown mode only after verifying S2S', async () => {
+    const env = { ...configured, AUTH_MODE: 'other' };
+    expect((await post({ AUTH_MODE: 'other' })).status).toBe(503);
+    expect((await post(env)).status).toBe(401);
+    const res = await post(env, sign());
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'Invalid AUTH_MODE: expected "env" or "gateway".' });
+  });
+
   it.each(['GET', 'DELETE'])('requires a signature on %s requests', async (method) => {
     const request = new Request('https://worker.local/mcp', { method });
     expect((await worker.fetch(request, configured)).status).toBe(401);
@@ -54,7 +75,7 @@ describe('Worker gateway signing', () => {
   });
 
   it('refuses wrong and expired signatures', async () => {
-    expect((await post(configured, sign('wrong-key'))).status).toBe(401);
+    expect((await post(configured, sign('w'.repeat(32)))).status).toBe(401);
     const expired = sign(secret, Math.floor(Date.now() / 1000) - 301);
     expect((await post(configured, expired)).status).toBe(401);
   });
@@ -85,13 +106,20 @@ describe('Worker CORS', () => {
       expect(responses.map((res) => res.status)).toEqual([200, 200, 204, 200, 401, 503, 404]);
       for (const res of responses) {
         expect(res.headers.get(allowOrigin)).toBe(CORS_ALLOWED_ORIGINS ? origin : null);
-        if (CORS_ALLOWED_ORIGINS) expect(res.headers.get('Vary')).toContain('Origin');
+        if (CORS_ALLOWED_ORIGINS) expect(res.headers.get('Vary')).toBe('Origin');
       }
     }
   );
 
+  it('varies by Origin even without an Origin header', async () => {
+    const res = await worker.fetch(new Request('https://worker.local/health'), { CORS_ALLOWED_ORIGINS: origin });
+    expect(res.headers.get(allowOrigin)).toBeNull();
+    expect(res.headers.get('Vary')).toBe('Origin');
+  });
+
   it.each(['https://client.example.other', '*'])('does not echo %s', async (value) => {
     const res = await post({ CORS_ALLOWED_ORIGINS: `${origin}, *` }, undefined, value);
     expect(res.headers.get(allowOrigin)).toBeNull();
+    expect(res.headers.get('Vary')).toBe('Origin');
   });
 });

@@ -32,7 +32,7 @@ If you run an MSP on Autotask and you're tired of the context-switching tax, thi
 
 ### Behind Conduit (supported)
 
-Conduit runs `autotask-mcp` as a container sidecar and provisions it with its own `CONDUIT_S2S_SECRET`. The Conduit gateway signs every `/mcp` request with `X-Gateway-S2S`. This is the supported production path.
+Conduit runs `autotask-mcp` as a container sidecar and provisions it with its own `CONDUIT_S2S_SECRET`. Behind Conduit, CONDUIT_S2S_SECRET is the per-vendor key Conduit issues, not a shared master secret. The Conduit gateway signs every `/mcp` request with `X-Gateway-S2S`. This is the supported production path.
 
 ### Self-hosted Node container (supported, with S2S)
 
@@ -44,9 +44,9 @@ The HTTP server refuses to start if the secret is missing, empty or a known plac
 
 The Worker entry (`src/worker.ts` in `wrangler.json`) requires `CONDUIT_S2S_SECRET` as a Worker secret. In both authentication modes, every `/mcp` request except OPTIONS preflight must carry a valid `X-Gateway-S2S` header signed with that secret. Missing, invalid or expired signatures return 401. Gateway mode also requires `X-API-Key`, `X-API-Secret` and `X-Integration-Code`.
 
-A missing or empty secret returns 503 unless you set `MCP_ALLOW_INSECURE_DEV=1` for local development only. Known placeholders always return 503. The Deploy to Cloudflare button has been removed because the deploy flow does not prompt for the secret.
+A missing or empty secret returns 503 unless you set `MCP_ALLOW_INSECURE_DEV=1` for local development only. Known placeholders and non-empty secrets shorter than 32 characters after trimming always return 503. The Deploy to Cloudflare button has been removed because the deploy flow does not prompt for the secret.
 
-By default the Worker sends no `Access-Control-Allow-Origin` header. Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins to echo matching origins with `Vary: Origin`. The `/health` and `/healthz` probes stay open, and OPTIONS preflight returns 204.
+By default the Worker sends no `Access-Control-Allow-Origin` header. Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins to echo matching origins. With this list configured, every response includes `Vary: Origin`. The `/health` and `/healthz` probes stay open, and OPTIONS preflight returns 204.
 
 ### Durable Objects
 
@@ -368,7 +368,7 @@ Both headers (`X-Conduit-Acting-User-Email` and `X-Autotask-Impersonate-Acting-U
 
 Without a usable secret the bind address defaults to `127.0.0.1`. A configured secret honors `MCP_HTTP_HOST` (default `0.0.0.0` when that variable is unset, which is what the container image sets). Publish the host port on loopback unless a proxy sits in front.
 
-`/health` stays unauthenticated and does not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
+`/health` is a health check (no credentials required) and does not read credentials. The stdio transport does not use `CONDUIT_S2S_SECRET`.
 
 With a usable secret, every `/mcp` request must include:
 
@@ -606,7 +606,7 @@ CONDUIT_S2S_SECRET="$CONDUIT_S2S_SECRET" MCP_TRANSPORT=http MCP_HTTP_PORT=8080 n
 
 The HTTP transport exposes:
 - `POST /mcp` — MCP Streamable HTTP endpoint. Requires `X-Gateway-S2S` when `CONDUIT_S2S_SECRET` is set. See [X-Gateway-S2S signing](#x-gateway-s2s-signing).
-- `GET /health` — Unauthenticated health check (returns `{"status":"ok"}`). Does not read credentials.
+- `GET /health` — Health check (no credentials required) (returns `{"status":"ok"}`). Does not read credentials.
 
 Clients must send requests to `/mcp` with `Accept: application/json, text/event-stream` headers per the MCP Streamable HTTP specification.
 

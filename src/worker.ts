@@ -39,6 +39,7 @@ import { isUsableConduitS2sSecret, S2S_HEADER, verifyS2sHeader } from './mcp/s2s
 import { Logger } from './utils/logger.js';
 import {
   getServerVersion,
+  INVALID_AUTH_MODE,
   parseCredentialsFromHeaders,
   parseImpersonationResourceId,
   parseChangeReceiptsMode,
@@ -61,6 +62,8 @@ export interface Env {
   CHANGE_RECEIPTS?: string;
 }
 
+const MIN_S2S_SECRET_LENGTH = 32;
+
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
@@ -79,14 +82,16 @@ function withCors(res: Response, request: Request, env: Env): Response {
   const headers = new Headers(res.headers);
   for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
   headers.delete('Access-Control-Allow-Origin');
-  const origin = request.headers.get('Origin');
-  if (
-    origin &&
-    origin !== '*' &&
-    env.CORS_ALLOWED_ORIGINS?.split(',').some((entry) => entry.trim() === origin)
-  ) {
-    headers.set('Access-Control-Allow-Origin', origin);
-    headers.append('Vary', 'Origin');
+  const allowedOrigins = env.CORS_ALLOWED_ORIGINS?.trim();
+  if (allowedOrigins) {
+    const vary = headers.get('Vary')?.split(',');
+    if (!vary?.some((field) => field.trim().toLowerCase() === 'origin')) {
+      headers.append('Vary', 'Origin');
+    }
+    const origin = request.headers.get('Origin');
+    if (origin && origin !== '*' && allowedOrigins.split(',').some((entry) => entry.trim() === origin)) {
+      headers.set('Access-Control-Allow-Origin', origin);
+    }
   }
   return new Response(res.body, {
     status: res.status,
@@ -195,7 +200,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   if (url.pathname === '/mcp') {
     const secret = env.CONDUIT_S2S_SECRET?.trim() ?? '';
     if (
-      !isUsableConduitS2sSecret(secret) &&
+      (secret.length < MIN_S2S_SECRET_LENGTH || !isUsableConduitS2sSecret(secret)) &&
       (secret !== '' || env.MCP_ALLOW_INSECURE_DEV !== '1')
     ) {
       return json({ error: 'CONDUIT_S2S_SECRET is not configured with a real secret.' }, 503);
@@ -210,9 +215,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       );
     }
 
-    const isGatewayMode = (env.AUTH_MODE ?? 'env') === 'gateway';
+    const mode = env.AUTH_MODE || 'env';
+    if (mode !== 'env' && mode !== 'gateway') {
+      return json({ error: INVALID_AUTH_MODE }, 400);
+    }
 
-    if (isGatewayMode) {
+    if (mode === 'gateway') {
       const parsed = parseCredentialsFromHeaders(
         Object.fromEntries(request.headers) as Record<
           string,
