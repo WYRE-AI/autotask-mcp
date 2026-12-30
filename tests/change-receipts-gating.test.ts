@@ -7,6 +7,7 @@ import { loadEnvironmentConfig, parseChangeReceiptsMode, type ChangeReceiptsMode
 import { Logger } from '../src/utils/logger';
 import { RECEIPT_META_KEY, undoDigest, type ChangeReceipt } from '../src/utils/receipt';
 import worker from '../src/worker';
+import { configured, sign } from './worker-signing.js';
 
 const logger = new Logger('error');
 const updateTool = 'autotask_update_ticket';
@@ -102,7 +103,11 @@ test('passes the underlying receipt through the lazy dispatcher in on mode', asy
 
 test('uses the Worker environment for on mode', async () => {
   mockService();
-  const result = await readResult(await worker.fetch(request(), { AUTH_MODE: 'gateway', CHANGE_RECEIPTS: 'on' }));
+  const req = request();
+  req.headers.set('X-Gateway-S2S', sign());
+  const result = await readResult(await worker.fetch(req, {
+    ...configured, AUTH_MODE: 'gateway', CHANGE_RECEIPTS: 'on',
+  }));
   expect(result._meta?.[RECEIPT_META_KEY]).toMatchObject({ tool: updateTool, reversible: true });
 });
 
