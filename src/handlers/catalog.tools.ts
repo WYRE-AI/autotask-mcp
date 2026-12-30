@@ -12,7 +12,7 @@ const RETIRE = 'Set false to retire it: Autotask has no delete for this record.'
 const CONTRACT_PRICES =
   'Autotask does not document whether a catalog price or cost change affects contracts and quotes that already use this item, so confirm price changes with the user first.';
 const UPDATE_RESULT =
-  'Send only the fields to change. Returns the old and new value of each field, and lists any field Autotask did not apply.';
+  'Send only the fields to change. Returns the old and new value of each changed field, and lists any field Autotask did not apply. If read-back fails, returns verified: false with the requested values and the read-back error.';
 const COST = 'Cost per unit. Autotask may ignore it if the API user cannot see costs.';
 const CREATE_ONCE =
   'Search first to avoid duplicates. If a create times out or fails with a network error, search again before retrying: the record may exist.';
@@ -81,6 +81,10 @@ const PRODUCT_FIELDS: Properties = {
 const id = (description: string) => ({ type: 'number', description });
 const BUNDLE_ID = { serviceBundleId: id('Service bundle ID') };
 
+const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const additive = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+const updating = { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true };
+
 const destructive = (title: string) => ({
   title,
   readOnlyHint: false,
@@ -101,37 +105,43 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
     'autotask_create_product',
     'Create a product in the Autotask catalog. isActive defaults to true and isSerialized to false. ' + CREATE_ONCE,
     PRODUCT_FIELDS,
-    ['name', 'chargeBillingCodeID']
+    ['name', 'chargeBillingCodeID'],
+    additive
   ),
   tool(
     'autotask_update_product',
     `Update or retire a catalog product. ${UPDATE_RESULT} ${CONTRACT_PRICES}`,
     { productId: id('Product ID to update'), ...PRODUCT_FIELDS },
-    ['productId']
+    ['productId'],
+    updating
   ),
   tool(
     'autotask_create_service',
     'Create a recurring service in the Autotask catalog (not a service call). periodType cannot be changed later. ' + CREATE_ONCE,
     { ...SERVICE_FIELDS, periodType: { type: 'number', description: PERIOD_TYPE('Services') } },
-    ['name', 'unitPrice', 'periodType', 'billingCodeID']
+    ['name', 'unitPrice', 'periodType', 'billingCodeID'],
+    additive
   ),
   tool(
     'autotask_update_service',
     `Update or retire a recurring service in the catalog (not a service call). ${UPDATE_RESULT} ${CONTRACT_PRICES}`,
     { serviceId: id('Service ID to update'), ...SERVICE_FIELDS },
-    ['serviceId']
+    ['serviceId'],
+    updating
   ),
   tool(
     'autotask_create_service_bundle',
     'Create a service bundle. It starts empty and cannot be used on contracts or quotes until services are added with autotask_create_service_bundle_service. periodType cannot be changed later. ' + CREATE_ONCE,
     { ...BUNDLE_FIELDS, periodType: { type: 'number', description: PERIOD_TYPE('ServiceBundles') } },
-    ['name', 'periodType', 'billingCodeID']
+    ['name', 'periodType', 'billingCodeID'],
+    additive
   ),
   tool(
     'autotask_update_service_bundle',
     `Update a service bundle's own fields. To change which services it contains, use the service_bundle_service tools. ${UPDATE_RESULT} ${CONTRACT_PRICES}`,
     { serviceBundleId: id('Service bundle ID to update'), ...BUNDLE_FIELDS },
-    ['serviceBundleId']
+    ['serviceBundleId'],
+    updating
   ),
   tool(
     'autotask_delete_service_bundle',
@@ -145,13 +155,15 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
     'autotask_search_service_bundle_services',
     'List the services contained in a service bundle. Each row has the serviceID and the row id needed to remove it.',
     { ...BUNDLE_ID, pageSize: { type: 'number', description: 'Number of results to return (default: 100, max: 500)', minimum: 1, maximum: 500 } },
-    ['serviceBundleId']
+    ['serviceBundleId'],
+    readOnly
   ),
   tool(
     'autotask_create_service_bundle_service',
     'Add an existing catalog service to a service bundle. A service can be in a bundle only once. The bundle price may be recalculated.',
     { ...BUNDLE_ID, serviceId: id('Catalog service ID to add') },
-    ['serviceBundleId', 'serviceId']
+    ['serviceBundleId', 'serviceId'],
+    additive
   ),
   tool(
     'autotask_delete_service_bundle_service',
@@ -176,7 +188,8 @@ export const CATALOG_WRITE_TOOLS: McpTool[] = [
       isActive: { type: 'boolean', description: 'Default true' },
       pageSize: { type: 'number', description: 'Number of results to return (default: 100, max: 500)', minimum: 1, maximum: 500 },
     },
-    []
+    [],
+    readOnly
   ),
 ];
 

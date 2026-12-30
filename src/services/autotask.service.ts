@@ -2899,6 +2899,8 @@ export class AutotaskService {
       if (!before) throw new Error(`${entity} record ${id} not found. Nothing was changed.`);
       // No PUT fallback: PUT blanks every field missing from the body.
       await http.update(entity, id, updates, { putFallback: false });
+      if (entity === 'Services') this.serviceCatalogCache.delete(id);
+      if (entity === 'ServiceBundles') this.bundleCatalogCache.delete(id);
       this.logger.info(`${entity} record ${id} updated: fields=${fields.join(', ')}`);
     } catch (error) {
       this.logger.error(`Failed to update ${entity} record ${id}:`, error);
@@ -2906,15 +2908,24 @@ export class AutotaskService {
     }
 
     let after: Record<string, any> | null = null;
+    let readBackError: { status?: number | undefined; message: string } = {
+      message: `${entity} record ${id} not found.`,
+    };
     try {
       after = await http.get<Record<string, any>>(entity, id);
     } catch (error) {
+      const status = (error as { status?: unknown } | null)?.status;
+      readBackError = {
+        ...(typeof status === 'number' ? { status } : {}),
+        message: error instanceof Error ? error.message : String(error),
+      };
       this.logger.warn(`${entity} record ${id} was updated but could not be read back:`, error);
     }
     if (!after) {
       return {
         id,
         verified: false,
+        readBackError,
         before: Object.fromEntries(fields.map(field => [field, before[field] ?? null])),
         requested: updates,
       };
@@ -2936,6 +2947,7 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       await http.delete('ServiceBundles', id);
+      this.bundleCatalogCache.delete(id);
       this.logger.info(`Service bundle ${id} deleted`);
     } catch (error) {
       this.logger.error(`Failed to delete service bundle ${id}:`, error);
@@ -2961,7 +2973,9 @@ export class AutotaskService {
   async createServiceBundleService(serviceBundleID: number, serviceID: number): Promise<number> {
     const http = await this.ensureClient();
     try {
-      return await http.childCreate('ServiceBundles', serviceBundleID, 'Services', { serviceBundleID, serviceID });
+      const id = await http.childCreate('ServiceBundles', serviceBundleID, 'Services', { serviceBundleID, serviceID });
+      this.bundleCatalogCache.delete(serviceBundleID);
+      return id;
     } catch (error) {
       this.logger.error(`Failed to add service ${serviceID} to bundle ${serviceBundleID}:`, error);
       throw error;
@@ -2972,6 +2986,7 @@ export class AutotaskService {
     const http = await this.ensureClient();
     try {
       await http.childDelete('ServiceBundles', serviceBundleID, 'Services', id);
+      this.bundleCatalogCache.delete(serviceBundleID);
     } catch (error) {
       this.logger.error(`Failed to remove row ${id} from bundle ${serviceBundleID}:`, error);
       throw error;

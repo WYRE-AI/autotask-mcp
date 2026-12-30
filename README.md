@@ -493,7 +493,9 @@ The server provides 124 tools for interacting with Autotask:
 - `autotask_search_service_bundle_services` / `autotask_create_service_bundle_service` / `autotask_delete_service_bundle_service` - List, add, and remove the services in a bundle
 - `autotask_search_billing_codes` - Find the billing code a new product, service, or bundle needs
 
-> Autotask has no delete for products and services; retire them with `isActive: false`. Creating or updating services needs an API user with System Administrator level security.
+> Update tools return the old and new value of each field that changed and list fields Autotask did not apply. If the update is saved but read-back fails, they return `verified: false` with the previous values, the requested values, and the read-back error instead of new values.
+>
+> Autotask has no delete for products and services; retire them with `isActive: false`. Deleting a service bundle with `autotask_delete_service_bundle` is permanent. Creating or updating services needs an API user with System Administrator level security.
 
 #### Contract Operations
 - `autotask_search_contracts` - Search contracts (name, company, status, type, end-date range)

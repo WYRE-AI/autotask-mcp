@@ -965,8 +965,13 @@ export class AutotaskToolHandler {
       };
     }
 
-    const isCreate = /\b(?:create|add|new)\b/.test(intent);
-    const isUpdate = /\b(?:update|edit|change|rename|retire|deactivate)\b/.test(intent);
+    // Quoted text names an item. A read verb before any write verb keeps the intent a search.
+    const catalogAction = intent.replace(/"[^"]*"|`[^`]*`|“[^”]*”|(^|\s)'[^']*'/g, ' ');
+    const readAt = catalogAction.search(/\b(?:find|search|list|show|get|look ?up|lookup|view|which|what)\b/);
+    const writeAt = catalogAction.search(/\b(?:create|add|new|update|edit|change|rename|retire|deactivate)\b/);
+    const isRead = readAt >= 0 && (writeAt < 0 || readAt < writeAt);
+    const isCreate = !isRead && /\b(?:create|add|new)\b/.test(catalogAction);
+    const isUpdate = !isRead && /\b(?:update|edit|change|rename|retire|deactivate)\b/.test(catalogAction);
 
     if (/\bbilling codes?\b/.test(intent) && !isCreate && !isUpdate) {
       return {
@@ -1333,7 +1338,9 @@ export class AutotaskToolHandler {
       const r = await s.updateCatalogItem(entity, id, catalogFields(tool, args, idArg));
       const label = `${idArg} ${id}`;
       if (!r.verified) {
-        return { result: r, message: `Update of ${label} was saved, but the record could not be read back to confirm the new values.` };
+        const status = r.readBackError?.status;
+        const reason = status !== undefined ? ` (HTTP ${status})` : r.readBackError ? ` (${r.readBackError.message})` : '';
+        return { result: r, message: `Update of ${label} was saved, but the record could not be read back to confirm the new values${reason}.` };
       }
       const ignored = r.notApplied.map(f => f.field);
       return {

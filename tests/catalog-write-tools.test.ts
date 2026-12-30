@@ -313,3 +313,85 @@ describe('autotask_router', () => {
     expect((await call('autotask_router', { intent: 'create a service call' })).json.data.suggestedTool).not.toBe('autotask_create_service');
   });
 });
+
+describe('catalog annotations and review regressions', () => {
+  test.each([
+    ['autotask_create_product', false, false, false],
+    ['autotask_create_service', false, false, false],
+    ['autotask_create_service_bundle', false, false, false],
+    ['autotask_create_service_bundle_service', false, false, false],
+    ['autotask_update_product', false, true, true],
+    ['autotask_update_service', false, true, true],
+    ['autotask_update_service_bundle', false, true, true],
+    ['autotask_delete_service_bundle', false, true, false],
+    ['autotask_delete_service_bundle_service', false, true, false],
+    ['autotask_search_service_bundle_services', true, false, true],
+    ['autotask_search_billing_codes', true, false, true],
+  ])('%s declares its MCP annotations', (name, readOnlyHint, destructiveHint, idempotentHint) => {
+    expect(find(name as string).annotations).toMatchObject({ readOnlyHint, destructiveHint, idempotentHint });
+  });
+
+  test.each([
+    ['find a new service', 'autotask_search_services'],
+    ['find product "New Laptop"', 'autotask_search_products'],
+    ['list new service bundle', 'autotask_search_service_bundles'],
+    ['show service 12 change history', 'autotask_search_services'],
+    ['look up new billing codes', 'autotask_search_billing_codes'],
+    ['create a product named "Show Me"', 'autotask_create_product'],
+    ['update service 12 and show the result', 'autotask_update_service'],
+    ["update customer's service 12", 'autotask_update_service'],
+  ])('%s -> %s', async (intent, expected) => {
+    const { call } = setup();
+    expect((await call('autotask_router', { intent })).json.data.suggestedTool).toBe(expected);
+  });
+
+  test.each([
+    ['Services', 'serviceCatalogCache'],
+    ['ServiceBundles', 'bundleCatalogCache'],
+  ] as const)('%s updates clear only the matching cache entry after a successful write', async (entity, cacheName) => {
+    setup(item({ id: 5, unitPrice: 1 }), { status: 400, body: { errors: ['bad'] } },
+      item({ id: 5, unitPrice: 1 }), ok(), { status: 400, body: { errors: ['no read'] } });
+    const service = new AutotaskService(config, logger);
+    const cache = (service as any)[cacheName] as Map<number, any>;
+    cache.set(5, { id: 5 });
+    cache.set(6, { id: 6 });
+    await expect(service.updateCatalogItem(entity, 5, { unitPrice: 2 })).rejects.toThrow();
+    expect(cache.has(5)).toBe(true);
+    await expect(service.updateCatalogItem(entity, 5, { unitPrice: 2 })).resolves.toMatchObject({ verified: false });
+    expect(cache.has(5)).toBe(false);
+    expect(cache.has(6)).toBe(true);
+  });
+
+  test.each([
+    [(s: AutotaskService) => s.deleteServiceBundle(5), ok()],
+    [(s: AutotaskService) => s.createServiceBundleService(5, 8), ok({ itemId: 9 })],
+    [(s: AutotaskService) => s.deleteServiceBundleService(5, 8), ok()],
+  ])('bundle changes clear the cached bundle', async (action, reply) => {
+    setup(reply);
+    const service = new AutotaskService(config, logger);
+    const cache = (service as any).bundleCatalogCache as Map<number, any>;
+    cache.set(5, { id: 5 });
+    await action(service);
+    expect(cache.has(5)).toBe(false);
+  });
+
+  test.each([
+    [400, { errors: ['nope'] }],
+    [403, { errors: ['forbidden'] }],
+  ])('read-back HTTP %s is returned with the saved update', async (status, body) => {
+    const { call } = setup(item({ id: 5, unitPrice: 1 }), ok(), { status: status as number, body });
+    const r = await call('autotask_update_service', { serviceId: 5, unitPrice: 2 });
+    expect(r.isError).toBe(false);
+    expect(r.json.data).toMatchObject({
+      verified: false,
+      readBackError: { status, message: expect.stringContaining((body.errors as string[])[0]!) },
+    });
+    expect(r.json.message).toContain('HTTP ' + status);
+  });
+
+  test('a missing read-back record is explained', async () => {
+    const { call } = setup(item({ id: 5, unitPrice: 1 }), ok(), ok({ item: null }));
+    const r = await call('autotask_update_service', { serviceId: 5, unitPrice: 2 });
+    expect(r.json.data.readBackError).toEqual({ message: 'Services record 5 not found.' });
+  });
+});

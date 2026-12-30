@@ -106,7 +106,7 @@ The Autotask MCP Server provides 124 tools. This reference lists commonly used t
 
 ## Products, Services, and Bundles
 
-Update tools return the old and new value of each field. Autotask has no delete for products and services; retire them with `isActive: false`.
+Update tools return the old and new value of each field that changed and list fields Autotask did not apply. If the update is saved but read-back fails, they return `verified: false` with the previous values, the requested values, and the read-back error instead of new values. Autotask has no delete for products and services; retire them with `isActive: false`.
 
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|

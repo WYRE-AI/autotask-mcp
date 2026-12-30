@@ -518,7 +518,7 @@ export type CatalogUpdateResult =
       notApplied: Array<{ field: string; requested: unknown; actual: unknown }>;
     }
   /** Saved, but the record could not be read back to confirm the new values. */
-  | { id: number; verified: false; before: Record<string, unknown>; requested: Record<string, unknown> };
+  | { id: number; verified: false; before: Record<string, unknown>; requested: Record<string, unknown>; readBackError?: { status?: number | undefined; message: string } };
 
 export interface AutotaskQuoteItem {
   id?: number;
