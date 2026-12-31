@@ -8,6 +8,7 @@ import { FieldsUnavailable, PicklistCache, PicklistValue } from '../services/pic
 import { Logger } from '../utils/logger.js';
 import { formatCompactResponse, detectEntityType, COMPACT_SEARCH_TOOLS } from '../utils/response.formatter.js';
 import { MappingService } from '../utils/mapping.service.js';
+import { resolveFieldInfoEntity } from '../utils/field-info-entity.js';
 import { mapWithConcurrency } from '../utils/concurrency.js';
 import { TOOL_DEFINITIONS, TOOL_CATEGORIES } from './tool.definitions.js';
 import { buildTicketCard, fetchRecentTicketNotes, type RecentTicketNotes, type TicketCard } from './card.builder.js';
@@ -2069,16 +2070,7 @@ export class AutotaskToolHandler {
         if (typeof rawEntityType !== 'string' || rawEntityType.length === 0) {
           throw new Error('entityType is required — e.g. { "entityType": "Tickets" } or { "entityType": "TicketNotes", "fieldName": "noteType" }');
         }
-        // Normalize common entity type aliases to correct Autotask REST API names
-        const entityAliases: Record<string, string> = {
-          'tasks': 'ProjectTasks',
-          'task': 'ProjectTasks',
-          'projecttask': 'ProjectTasks',
-          'ticketnotes': 'TicketNotes',
-          'projectnotes': 'ProjectNotes',
-          'companynotes': 'CompanyNotes',
-        };
-        const entityType = entityAliases[rawEntityType.toLowerCase()] || rawEntityType;
+        const entityType = resolveFieldInfoEntity(rawEntityType);
         const { fields, unavailable } = await this.picklistCache.lookupFields(entityType);
         const httpStatus = unavailable?.status !== undefined ? ` (HTTP ${unavailable.status})` : '';
         if (unavailable && fields.length === 0) {

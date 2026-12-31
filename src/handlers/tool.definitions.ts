@@ -2905,7 +2905,7 @@ export const TOOL_DEFINITIONS: McpTool[] = [
       properties: {
         entityType: {
           type: 'string',
-          description: 'The Autotask entity type (e.g., "Tickets", "Companies", "Contacts", "Projects", "ProjectTasks", "TicketNotes"). Note: project tasks use "ProjectTasks" (or "Tasks" which auto-maps). See Autotask REST API entity names.'
+          description: 'The Autotask entity type (e.g., "Tickets", "Companies", "Contacts", "Projects", "Tasks", "TicketNotes", "ContractNotes"). Use the Autotask REST API entity name, including for child entities. Known names are case-insensitive; singular names are also accepted. "ProjectTasks" is accepted as an alias for "Tasks", and "ProjectPhases" for "Phases".'
         },
         fieldName: {
           type: 'string',

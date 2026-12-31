@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- **`autotask_get_field_info` returned 404 for `Tasks`** (#441). The tool rewrote `Tasks` to `ProjectTasks`, which is not an Autotask REST entity. Project tasks now use `/Tasks/entityInformation/fields`, and `ProjectTasks` remains accepted as an alias for `Tasks`. Known top-level and child entities are normalized consistently regardless of case or singular/plural form, using the entity's own `/entityInformation/fields` endpoint. `ProjectPhases` is accepted as an alias for `Phases`.
+
 - **Deduplicate per-tenant `MappingService` cache warm-ups and trim company pagination payload** ([WYREAI-2357](https://linear.app/wyre-ai/issue/WYREAI-2357)). In gateway mode each request constructs a new `MappingService`; previously, in-flight company/resource refresh promises were instance-scoped rather than tenant-scoped, so concurrent requests arriving during a multi-page company walk (>2.5 s) each spawned duplicate background `listAllCompanies()` paginations and drove V8 heap OOMs. `MappingService` now coalesces in-flight company and resource refreshes per credential-HMAC tenant entry (with a 120 s dead-load replacement timeout and 401/403 cache invalidation/eviction), and `listAllCompanies()` requests `IncludeFields: ['id', 'companyName']` and projects each page as it arrives instead of retaining full raw company objects across all pages.
 
 - **An unknown ID is reported as not found.** Autotask answers a by-ID read for a missing record with HTTP 200 and `{ "item": null }`. That was returned as if it were the record ("retrieved successfully"). By-ID reads of records and child records (notes, attachments) now report it as not found.
