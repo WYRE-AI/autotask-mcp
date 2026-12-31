@@ -504,6 +504,7 @@ The server provides 113 tools for interacting with Autotask:
 
 #### Utility Operations
 - `autotask_test_connection` - Test API connectivity
+- `autotask_get_field_info` - Get field definitions and picklist values for an entity. Use the Autotask REST entity name, such as `Tasks`, `TicketNotes`, `ProjectNotes`, `TaskNotes` or `ContractNotes`. This also applies to child entities. Known entity names are case-insensitive and may be singular or plural; `ProjectTasks` is a legacy alias for `Tasks`, and `ProjectPhases` is an alias for `Phases`.
 
 ### Example Tool Usage
 

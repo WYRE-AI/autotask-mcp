@@ -125,7 +125,7 @@ The Autotask MCP Server provides 113 tools. This reference lists commonly used t
 | `autotask_list_queues` | List all available ticket queues |
 | `autotask_list_ticket_statuses` | List all ticket status values |
 | `autotask_list_ticket_priorities` | List all ticket priority levels |
-| `autotask_get_field_info` | Get field definitions for any entity type |
+| `autotask_get_field_info` | Get field definitions for any entity type, including child entities such as `Tasks`, `TicketNotes` and `ContractNotes`. Known names are case-insensitive and may be singular or plural; `ProjectTasks` is a legacy alias for `Tasks`. |
 
 ## Response Format
 
