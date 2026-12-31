@@ -18,6 +18,7 @@ const VALID_ENTITIES = [
   'Tasks', 'TicketNotes', 'ProjectNotes', 'TaskNotes', 'CompanyNotes',
   'ContractNotes', 'ContractCharges', 'ContractServices', 'ContractBlocks',
   'Phases', 'QuoteItems', 'Tickets', 'Companies', 'TimeEntries', 'FutureEntity',
+  'TagAliases', 'ContactWebhook', 'ContactWebhookField',
 ];
 
 let sequence = 0;
@@ -94,6 +95,11 @@ describe('autotask_get_field_info entity routes', () => {
     ['Company', 'Companies'],
     ['time_entry', 'TimeEntries'],
     [' Tickets ', 'Tickets'],
+    ['TagAlias', 'TagAliases'],
+    ['TagAliases', 'TagAliases'],
+    ['ContactWebhook', 'ContactWebhook'],
+    ['contact_webhooks', 'ContactWebhook'],
+    ['ContactWebhookFields', 'ContactWebhookField'],
     ['FutureEntity', 'FutureEntity'],
   ])('resolves %s to %s', async (input, expected) => {
     const handler = makeHandler();

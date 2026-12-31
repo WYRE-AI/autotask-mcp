@@ -65,10 +65,16 @@ const aliases = new Map<string, string>();
 
 for (const entity of FIELD_INFO_ENTITIES) {
   let singular = entity;
-  if (entity.endsWith('ies')) singular = entity.slice(0, -3) + 'y';
+  if (entity === 'TagAliases') singular = 'TagAlias';
+  else if (entity.endsWith('ies')) singular = entity.slice(0, -3) + 'y';
   else if (entity === 'Taxes') singular = 'Tax';
   else if (entity.endsWith('s') && !entity.endsWith('ss')) singular = entity.slice(0, -1);
   aliases.set(singular.toLowerCase(), entity);
+}
+for (const entity of FIELD_INFO_ENTITIES) {
+  if (/^ContactWebhook/.test(entity)) {
+    aliases.set((entity + 's').toLowerCase(), entity);
+  }
 }
 for (const entity of FIELD_INFO_ENTITIES) {
   aliases.set(entity.toLowerCase(), entity);
@@ -79,6 +85,11 @@ for (const entity of FIELD_INFO_ENTITIES) {
 for (const alias of ['projecttask', 'projecttasks']) aliases.set(alias, 'Tasks');
 for (const alias of ['projectphase', 'projectphases']) aliases.set(alias, 'Phases');
 
+/**
+ * Resolve a caller's entity name to the Autotask REST path used for field info.
+ * Known names may be singular or plural, in any case, and may contain spaces,
+ * underscores or hyphens. Unrecognized names are returned unchanged.
+ */
 export function resolveFieldInfoEntity(input: string): string {
   const key = input.trim().toLowerCase();
   return aliases.get(key) ?? aliases.get(key.replace(/[\s_-]+/g, '')) ?? input;
