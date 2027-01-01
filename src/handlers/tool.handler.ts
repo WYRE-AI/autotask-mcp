@@ -2114,7 +2114,7 @@ export class AutotaskToolHandler {
           postedBefore: a.postedBefore,
           page: a.page,
           pageSize: a.pageSize
-        } as any);
+        });
         return { result: r, message: `Found ${r.length} billing items` };
       }],
       ['autotask_get_billing_item', async (a) => {
@@ -2132,7 +2132,7 @@ export class AutotaskToolHandler {
           approvedBefore: a.approvedBefore,
           page: a.page,
           pageSize: a.pageSize
-        } as any);
+        });
         return { result: r, message: `Found ${r.length} billing item approval levels` };
       }],
 
@@ -2153,7 +2153,7 @@ export class AutotaskToolHandler {
           dateWorkedBefore: a.dateWorkedBefore,
           page: a.page,
           pageSize: a.pageSize
-        } as any);
+        });
         return { result: r, message: `Found ${r.length} time entries` };
       }],
 

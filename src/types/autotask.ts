@@ -712,6 +712,29 @@ export interface AutotaskQueryOptionsExtended extends AutotaskQueryOptions {
   expenseReportId?: number;
   startDate?: string;
   endDate?: string;
+  // Billing item / time entry / service-call search filters
+  ticketId?: number;
+  projectId?: number;
+  contractId?: number;
+  invoiceId?: number;
+  isInvoiced?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  postedAfter?: string;
+  postedBefore?: string;
+  timeEntryId?: number;
+  approvalResourceId?: number;
+  approvalLevel?: number;
+  approvedAfter?: string;
+  approvedBefore?: string;
+  resourceId?: number;
+  taskId?: number;
+  dateWorkedAfter?: string;
+  dateWorkedBefore?: string;
+  approvalStatus?: 'approved' | 'unapproved' | string;
+  billable?: boolean | null;
+  serviceCallId?: number;
+  serviceCallTicketId?: number;
 }
 
 // Note: Ticket status values are instance-specific picklist values.

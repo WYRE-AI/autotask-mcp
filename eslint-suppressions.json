@@ -11,7 +11,7 @@
   },
   "src/handlers/tool.handler.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 53
+      "count": 50
     }
   },
   "src/services/autotask-http.ts": {
@@ -21,7 +21,7 @@
   },
   "src/services/autotask.service.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 95
+      "count": 44
     }
   },
   "src/types/autotask.ts": {
