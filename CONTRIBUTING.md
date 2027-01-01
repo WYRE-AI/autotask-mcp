@@ -41,6 +41,7 @@ npm run typecheck   # Type-check without emitting
 - ESM modules (`import`/`export`)
 - Prefer `async`/`await` over Promise chains
 - Follow existing patterns in the codebase
+- Do not introduce explicit `any`. Prefer `unknown` plus narrowing, a zod/schema-validated type at boundaries, or the vendor type. Existing violations are frozen in `eslint-suppressions.json`; after removing them run `npm run lint:prune-suppressions`.
 
 ## License
 
