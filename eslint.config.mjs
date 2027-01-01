@@ -2,12 +2,11 @@
 // dropped support for the .eslintrc format entirely. Uses the unified
 // `typescript-eslint` package, which bundles the parser and plugin in lockstep.
 //
-// Mirrors the previous config exactly:
-//   extends: eslint:recommended + @typescript-eslint/recommended
-//   env: node + es2021 (now expressed via globals.node)
-//   parserOptions: ecmaVersion latest, sourceType module
-//   rules: no-explicit-any=warn, no-unused-vars=warn (^_ ignore), no-console=off
-//   ignores: dist, node_modules, coverage, *.js
+// `@typescript-eslint/no-explicit-any` is an error. Existing violations are
+// frozen in eslint-suppressions.json (ESLint bulk suppressions); only new
+// `any` fails CI. Prefer `unknown` plus narrowing, a zod/schema-validated type
+// at boundaries, or the vendor type. After removing anys, run
+// `npm run lint:prune-suppressions`.
 import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 import globals from 'globals';
@@ -30,7 +29,9 @@ export default tseslint.config(
       },
     },
     rules: {
-      '@typescript-eslint/no-explicit-any': 'warn',
+      // Prefer unknown + narrowing, a zod/schema-validated type at boundaries,
+      // or the vendor type. Existing hits are baselined in eslint-suppressions.json.
+      '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/no-unused-vars': [
         'warn',
         { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
