@@ -3000,32 +3000,32 @@ export class AutotaskService {
       if (options.companyId !== undefined) {
         filters.push({ op: 'eq', field: 'companyID', value: options.companyId });
       }
-      if ((options as any).ticketId !== undefined) {
-        filters.push({ op: 'eq', field: 'ticketID', value: (options as any).ticketId });
+      if (options.ticketId !== undefined) {
+        filters.push({ op: 'eq', field: 'ticketID', value: options.ticketId });
       }
-      if ((options as any).projectId !== undefined) {
-        filters.push({ op: 'eq', field: 'projectID', value: (options as any).projectId });
+      if (options.projectId !== undefined) {
+        filters.push({ op: 'eq', field: 'projectID', value: options.projectId });
       }
-      if ((options as any).contractId !== undefined) {
-        filters.push({ op: 'eq', field: 'contractID', value: (options as any).contractId });
+      if (options.contractId !== undefined) {
+        filters.push({ op: 'eq', field: 'contractID', value: options.contractId });
       }
-      if ((options as any).invoiceId !== undefined) {
-        filters.push({ op: 'eq', field: 'invoiceID', value: (options as any).invoiceId });
+      if (options.invoiceId !== undefined) {
+        filters.push({ op: 'eq', field: 'invoiceID', value: options.invoiceId });
       }
-      if ((options as any).isInvoiced !== undefined) {
-        filters.push({ op: (options as any).isInvoiced ? 'exist' : 'notExist', field: 'invoiceID' });
+      if (options.isInvoiced !== undefined) {
+        filters.push({ op: options.isInvoiced ? 'exist' : 'notExist', field: 'invoiceID' });
       }
-      if ((options as any).dateFrom) {
-        filters.push({ op: 'gte', field: 'itemDate', value: (options as any).dateFrom });
+      if (options.dateFrom) {
+        filters.push({ op: 'gte', field: 'itemDate', value: options.dateFrom });
       }
-      if ((options as any).dateTo) {
-        filters.push({ op: 'lte', field: 'itemDate', value: (options as any).dateTo });
+      if (options.dateTo) {
+        filters.push({ op: 'lte', field: 'itemDate', value: options.dateTo });
       }
-      if ((options as any).postedAfter) {
-        filters.push({ op: 'gte', field: 'postedDate', value: (options as any).postedAfter });
+      if (options.postedAfter) {
+        filters.push({ op: 'gte', field: 'postedDate', value: options.postedAfter });
       }
-      if ((options as any).postedBefore) {
-        filters.push({ op: 'lte', field: 'postedDate', value: (options as any).postedBefore });
+      if (options.postedBefore) {
+        filters.push({ op: 'lte', field: 'postedDate', value: options.postedBefore });
       }
 
       const { items } = await this.queryPage<AutotaskBillingItem>(
@@ -3045,20 +3045,20 @@ export class AutotaskService {
     try {
       this.logger.debug('Searching billing item approval levels with options:', options);
       const filters: QueryFilter[] = [];
-      if ((options as any).timeEntryId !== undefined) {
-        filters.push({ op: 'eq', field: 'timeEntryID', value: (options as any).timeEntryId });
+      if (options.timeEntryId !== undefined) {
+        filters.push({ op: 'eq', field: 'timeEntryID', value: options.timeEntryId });
       }
-      if ((options as any).approvalResourceId !== undefined) {
-        filters.push({ op: 'eq', field: 'approvalResourceID', value: (options as any).approvalResourceId });
+      if (options.approvalResourceId !== undefined) {
+        filters.push({ op: 'eq', field: 'approvalResourceID', value: options.approvalResourceId });
       }
-      if ((options as any).approvalLevel !== undefined) {
-        filters.push({ op: 'eq', field: 'approvalLevel', value: (options as any).approvalLevel });
+      if (options.approvalLevel !== undefined) {
+        filters.push({ op: 'eq', field: 'approvalLevel', value: options.approvalLevel });
       }
-      if ((options as any).approvedAfter) {
-        filters.push({ op: 'gte', field: 'approvalDateTime', value: (options as any).approvedAfter });
+      if (options.approvedAfter) {
+        filters.push({ op: 'gte', field: 'approvalDateTime', value: options.approvedAfter });
       }
-      if ((options as any).approvedBefore) {
-        filters.push({ op: 'lte', field: 'approvalDateTime', value: (options as any).approvedBefore });
+      if (options.approvedBefore) {
+        filters.push({ op: 'lte', field: 'approvalDateTime', value: options.approvedBefore });
       }
 
       const { items } = await this.queryPage<AutotaskBillingItemApprovalLevel>(
@@ -3077,41 +3077,41 @@ export class AutotaskService {
       this.logger.debug('Searching time entries with options:', options);
       const filters: QueryFilter[] = [];
 
-      if ((options as any).resourceId !== undefined) {
-        filters.push({ op: 'eq', field: 'resourceID', value: (options as any).resourceId });
+      if (options.resourceId !== undefined) {
+        filters.push({ op: 'eq', field: 'resourceID', value: options.resourceId });
       }
-      if ((options as any).ticketId !== undefined) {
-        filters.push({ op: 'eq', field: 'ticketID', value: (options as any).ticketId });
+      if (options.ticketId !== undefined) {
+        filters.push({ op: 'eq', field: 'ticketID', value: options.ticketId });
       }
       // No projectID filter: TimeEntries has no such field (issue #277), so the
       // clause could only be dropped or rejected by Autotask — never honoured.
-      if ((options as any).taskId !== undefined) {
-        filters.push({ op: 'eq', field: 'taskID', value: (options as any).taskId });
+      if (options.taskId !== undefined) {
+        filters.push({ op: 'eq', field: 'taskID', value: options.taskId });
       }
-      if ((options as any).dateWorkedAfter) {
-        filters.push({ op: 'gte', field: 'dateWorked', value: (options as any).dateWorkedAfter });
+      if (options.dateWorkedAfter) {
+        filters.push({ op: 'gte', field: 'dateWorked', value: options.dateWorkedAfter });
       }
-      if ((options as any).dateWorkedBefore) {
-        filters.push({ op: 'lte', field: 'dateWorked', value: (options as any).dateWorkedBefore });
+      if (options.dateWorkedBefore) {
+        filters.push({ op: 'lte', field: 'dateWorked', value: options.dateWorkedBefore });
       }
 
-      const approvalStatus = (options as any).approvalStatus;
+      const approvalStatus = options.approvalStatus;
       if (approvalStatus === 'unapproved') {
         filters.push({ op: 'notExist', field: 'billingApprovalDateTime' });
       } else if (approvalStatus === 'approved') {
         filters.push({ op: 'exist', field: 'billingApprovalDateTime' });
       }
 
-      if ((options as any).billable !== undefined) {
-        filters.push({ op: 'eq', field: 'isNonBillable', value: !(options as any).billable });
+      if (options.billable !== undefined) {
+        filters.push({ op: 'eq', field: 'isNonBillable', value: !options.billable });
       }
 
       // Autotask's isNonBillable filter is not exact: billable=true still returned entries it
       // reports as isNonBillable=true (time with no contract), so the returned value is checked too.
-      const billable = (options as any).billable;
+      const billable = options.billable;
       const keep = billable === undefined || billable === null
         ? undefined
-        : (t: AutotaskTimeEntry) => Boolean((t as any).isNonBillable) === !billable;
+        : (t: AutotaskTimeEntry) => Boolean(t.isNonBillable) === !billable;
       const { items } = await this.queryPage<AutotaskTimeEntry>(
         http, 'TimeEntries', filters.length > 0 ? filters : MATCH_ALL, options, 25, 500, keep);
       this.logger.info(`Retrieved ${items.length} time entries`);
@@ -3211,11 +3211,11 @@ export class AutotaskService {
     try {
       this.logger.debug('Searching service call tickets with options:', options);
       const filters: QueryFilter[] = [];
-      if ((options as any).serviceCallId !== undefined) {
-        filters.push({ op: 'eq', field: 'serviceCallID', value: (options as any).serviceCallId });
+      if (options.serviceCallId !== undefined) {
+        filters.push({ op: 'eq', field: 'serviceCallID', value: options.serviceCallId });
       }
-      if ((options as any).ticketId !== undefined) {
-        filters.push({ op: 'eq', field: 'ticketID', value: (options as any).ticketId });
+      if (options.ticketId !== undefined) {
+        filters.push({ op: 'eq', field: 'ticketID', value: options.ticketId });
       }
       const pageSize = Math.min(options.pageSize || 25, 200);
       const items = await http.query<AutotaskServiceCallTicket>(
@@ -3278,11 +3278,11 @@ export class AutotaskService {
     try {
       this.logger.debug('Searching service call ticket resources with options:', options);
       const filters: QueryFilter[] = [];
-      if ((options as any).serviceCallTicketId !== undefined) {
-        filters.push({ op: 'eq', field: 'serviceCallTicketID', value: (options as any).serviceCallTicketId });
+      if (options.serviceCallTicketId !== undefined) {
+        filters.push({ op: 'eq', field: 'serviceCallTicketID', value: options.serviceCallTicketId });
       }
-      if ((options as any).resourceId !== undefined) {
-        filters.push({ op: 'eq', field: 'resourceID', value: (options as any).resourceId });
+      if (options.resourceId !== undefined) {
+        filters.push({ op: 'eq', field: 'resourceID', value: options.resourceId });
       }
       const pageSize = Math.min(options.pageSize || 25, 200);
       const items = await http.query<AutotaskServiceCallTicketResource>(
